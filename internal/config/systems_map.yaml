@@ -1,0 +1,589 @@
+systems:
+  # Nintendo Home Consoles
+  - slug: nes
+    display_name: "Nintendo Entertainment System"
+    screenscraper_id: 3
+    igdb_platform_id: 18
+    esde_aliases: ["nes", "famicom"]
+    libretro_names: ["Nintendo - Nintendo Entertainment System"]
+    launchbox_platforms: ["Nintendo Entertainment System"]
+  - slug: fds
+    display_name: "Famicom Disk System"
+    screenscraper_id: 106
+    igdb_platform_id: 51
+    esde_aliases: ["fds"]
+    libretro_names: ["Nintendo - Family Computer Disk System"]
+    launchbox_platforms: ["Nintendo Famicom Disk System"]
+  - slug: snes
+    display_name: "Super Nintendo Entertainment System"
+    screenscraper_id: 4
+    igdb_platform_id: 19
+    esde_aliases: ["snes", "sfc", "snesna"]
+    libretro_names: ["Nintendo - Super Nintendo Entertainment System"]
+    launchbox_platforms: ["Super Nintendo Entertainment System"]
+  - slug: n64
+    display_name: "Nintendo 64"
+    screenscraper_id: 14
+    igdb_platform_id: 4
+    esde_aliases: ["n64"]
+    libretro_names: ["Nintendo - Nintendo 64"]
+    launchbox_platforms: ["Nintendo 64"]
+  - slug: gc
+    display_name: "Nintendo GameCube"
+    screenscraper_id: 13
+    igdb_platform_id: 21
+    esde_aliases: ["gc", "gamecube", "ngc"]
+    libretro_names: ["Nintendo - GameCube"]
+    launchbox_platforms: ["Nintendo GameCube"]
+  - slug: wii
+    display_name: "Nintendo Wii"
+    screenscraper_id: 16
+    igdb_platform_id: 5
+    esde_aliases: ["wii"]
+    libretro_names: ["Nintendo - Wii"]
+    launchbox_platforms: ["Nintendo Wii"]
+  - slug: wiiu
+    display_name: "Nintendo Wii U"
+    screenscraper_id: 18
+    igdb_platform_id: 41
+    esde_aliases: ["wiiu"]
+    libretro_names: ["Nintendo - Wii U"]
+    launchbox_platforms: ["Nintendo Wii U"]
+  - slug: switch
+    display_name: "Nintendo Switch"
+    screenscraper_id: 225
+    igdb_platform_id: 130
+    esde_aliases: ["switch", "nsw"]
+    libretro_names: ["Nintendo - Nintendo Switch"]
+    launchbox_platforms: ["Nintendo Switch"]
+
+  # Nintendo Handhelds
+  - slug: gb
+    display_name: "Game Boy"
+    screenscraper_id: 9
+    igdb_platform_id: 33
+    esde_aliases: ["gb"]
+    libretro_names: ["Nintendo - Game Boy"]
+    launchbox_platforms: ["Nintendo Game Boy"]
+  - slug: gbc
+    display_name: "Game Boy Color"
+    screenscraper_id: 10
+    igdb_platform_id: 22
+    esde_aliases: ["gbc"]
+    libretro_names: ["Nintendo - Game Boy Color"]
+    launchbox_platforms: ["Nintendo Game Boy Color"]
+  - slug: gba
+    display_name: "Game Boy Advance"
+    screenscraper_id: 12
+    igdb_platform_id: 24
+    esde_aliases: ["gba"]
+    libretro_names: ["Nintendo - Game Boy Advance"]
+    launchbox_platforms: ["Nintendo Game Boy Advance"]
+  - slug: virtualboy
+    display_name: "Virtual Boy"
+    screenscraper_id: 11
+    igdb_platform_id: 87
+    esde_aliases: ["virtualboy", "vb"]
+    libretro_names: ["Nintendo - Virtual Boy"]
+    launchbox_platforms: ["Nintendo Virtual Boy"]
+  - slug: nds
+    display_name: "Nintendo DS"
+    screenscraper_id: 15
+    igdb_platform_id: 20
+    esde_aliases: ["nds", "ds"]
+    libretro_names: ["Nintendo - Nintendo DS"]
+    launchbox_platforms: ["Nintendo DS"]
+  - slug: n3ds
+    display_name: "Nintendo 3DS"
+    screenscraper_id: 17
+    igdb_platform_id: 37
+    esde_aliases: ["n3ds", "3ds"]
+    libretro_names: ["Nintendo - Nintendo 3DS"]
+    launchbox_platforms: ["Nintendo 3DS"]
+  - slug: pokemini
+    display_name: "Pokemon Mini"
+    screenscraper_id: 211
+    igdb_platform_id: 166
+    esde_aliases: ["pokemini"]
+    libretro_names: ["Nintendo - Pokemon Mini"]
+    launchbox_platforms: ["Nintendo Pokemon Mini"]
+  - slug: gameandwatch
+    display_name: "Game & Watch"
+    screenscraper_id: 52
+    igdb_platform_id: 307
+    esde_aliases: ["gameandwatch", "gw"]
+    libretro_names: ["Handheld Electronic Game"]
+    launchbox_platforms: ["Nintendo Game & Watch"]
+
+  # Sega
+  - slug: sg-1000
+    display_name: "Sega SG-1000"
+    screenscraper_id: 109
+    igdb_platform_id: 84
+    esde_aliases: ["sg-1000", "sg1000"]
+    libretro_names: ["Sega - SG-1000"]
+    launchbox_platforms: ["Sega SG-1000"]
+  - slug: mastersystem
+    display_name: "Sega Master System"
+    screenscraper_id: 2
+    igdb_platform_id: 64
+    esde_aliases: ["mastersystem", "sms"]
+    libretro_names: ["Sega - Master System - Mark III"]
+    launchbox_platforms: ["Sega Master System"]
+  - slug: gamegear
+    display_name: "Sega Game Gear"
+    screenscraper_id: 21
+    igdb_platform_id: 35
+    esde_aliases: ["gamegear", "gg"]
+    libretro_names: ["Sega - Game Gear"]
+    launchbox_platforms: ["Sega Game Gear"]
+  - slug: genesis
+    display_name: "Sega Genesis / Mega Drive"
+    screenscraper_id: 1
+    igdb_platform_id: 29
+    esde_aliases: ["genesis", "megadrive", "md"]
+    libretro_names: ["Sega - Mega Drive - Genesis"]
+    launchbox_platforms: ["Sega Genesis", "Sega Mega Drive"]
+  - slug: segacd
+    display_name: "Sega CD / Mega-CD"
+    screenscraper_id: 20
+    igdb_platform_id: 78
+    esde_aliases: ["segacd", "megacd", "scd"]
+    libretro_names: ["Sega - Mega-CD - Sega CD"]
+    launchbox_platforms: ["Sega CD"]
+  - slug: sega32x
+    display_name: "Sega 32X"
+    screenscraper_id: 19
+    igdb_platform_id: 30
+    esde_aliases: ["sega32x", "32x"]
+    libretro_names: ["Sega - 32X"]
+    launchbox_platforms: ["Sega 32X"]
+  - slug: saturn
+    display_name: "Sega Saturn"
+    screenscraper_id: 22
+    igdb_platform_id: 32
+    esde_aliases: ["saturn"]
+    libretro_names: ["Sega - Saturn"]
+    launchbox_platforms: ["Sega Saturn"]
+  - slug: dreamcast
+    display_name: "Sega Dreamcast"
+    screenscraper_id: 23
+    igdb_platform_id: 23
+    esde_aliases: ["dreamcast", "dc"]
+    libretro_names: ["Sega - Dreamcast"]
+    launchbox_platforms: ["Sega Dreamcast"]
+  - slug: naomi
+    display_name: "Sega NAOMI"
+    screenscraper_id: 56
+    igdb_platform_id: 52
+    esde_aliases: ["naomi"]
+    libretro_names: ["Sega - NAOMI"]
+    launchbox_platforms: ["Sega Naomi"]
+  - slug: atomiswave
+    display_name: "Sammy Atomiswave"
+    screenscraper_id: 53
+    igdb_platform_id: 52
+    esde_aliases: ["atomiswave"]
+    libretro_names: ["Sammy - Atomiswave"]
+    launchbox_platforms: ["Sammy Atomiswave"]
+
+  # Sony
+  - slug: psx
+    display_name: "Sony PlayStation"
+    screenscraper_id: 57
+    igdb_platform_id: 7
+    esde_aliases: ["psx", "ps1", "psone", "playstation"]
+    libretro_names: ["Sony - PlayStation"]
+    launchbox_platforms: ["Sony Playstation"]
+  - slug: ps2
+    display_name: "Sony PlayStation 2"
+    screenscraper_id: 58
+    igdb_platform_id: 8
+    esde_aliases: ["ps2"]
+    libretro_names: ["Sony - PlayStation 2"]
+    launchbox_platforms: ["Sony Playstation 2"]
+  - slug: ps3
+    display_name: "Sony PlayStation 3"
+    screenscraper_id: 59
+    igdb_platform_id: 9
+    esde_aliases: ["ps3"]
+    libretro_names: ["Sony - PlayStation 3"]
+    launchbox_platforms: ["Sony Playstation 3"]
+  - slug: ps4
+    display_name: "Sony PlayStation 4"
+    screenscraper_id: 60
+    igdb_platform_id: 48
+    esde_aliases: ["ps4"]
+    libretro_names: ["Sony - PlayStation 4"]
+    launchbox_platforms: ["Sony Playstation 4"]
+  - slug: psp
+    display_name: "Sony PlayStation Portable"
+    screenscraper_id: 61
+    igdb_platform_id: 38
+    esde_aliases: ["psp"]
+    libretro_names: ["Sony - PlayStation Portable"]
+    launchbox_platforms: ["Sony PSP"]
+  - slug: psvita
+    display_name: "Sony PlayStation Vita"
+    screenscraper_id: 62
+    igdb_platform_id: 46
+    esde_aliases: ["psvita", "vita"]
+    libretro_names: ["Sony - PlayStation Vita"]
+    launchbox_platforms: ["Sony Playstation Vita"]
+
+  # Microsoft
+  - slug: xbox
+    display_name: "Microsoft Xbox"
+    screenscraper_id: 32
+    igdb_platform_id: 11
+    esde_aliases: ["xbox"]
+    libretro_names: ["Microsoft - Xbox"]
+    launchbox_platforms: ["Microsoft Xbox"]
+  - slug: xbox360
+    display_name: "Microsoft Xbox 360"
+    screenscraper_id: 33
+    igdb_platform_id: 12
+    esde_aliases: ["xbox360", "x360"]
+    libretro_names: ["Microsoft - Xbox 360"]
+    launchbox_platforms: ["Microsoft Xbox 360"]
+  - slug: xboxone
+    display_name: "Microsoft Xbox One"
+    screenscraper_id: 34
+    igdb_platform_id: 49
+    esde_aliases: ["xboxone"]
+    libretro_names: ["Microsoft - Xbox One"]
+    launchbox_platforms: ["Microsoft Xbox One"]
+
+  # NEC / Hudson
+  - slug: pcengine
+    display_name: "NEC PC Engine / TurboGrafx-16"
+    screenscraper_id: 31
+    igdb_platform_id: 86
+    esde_aliases: ["pcengine", "tg16", "pce"]
+    libretro_names: ["NEC - PC Engine - TurboGrafx 16"]
+    launchbox_platforms: ["NEC TurboGrafx-16", "NEC PC Engine"]
+  - slug: pcenginecd
+    display_name: "NEC PC Engine CD / TurboGrafx-CD"
+    screenscraper_id: 114
+    igdb_platform_id: 150
+    esde_aliases: ["pcenginecd", "tg-cd", "pcecd"]
+    libretro_names: ["NEC - PC Engine CD - TurboGrafx-CD"]
+    launchbox_platforms: ["NEC TurboGrafx-CD"]
+  - slug: supergrafx
+    display_name: "NEC SuperGrafx"
+    screenscraper_id: 105
+    igdb_platform_id: 128
+    esde_aliases: ["supergrafx", "sgx"]
+    libretro_names: ["NEC - PC Engine SuperGrafx"]
+    launchbox_platforms: ["NEC SuperGrafx"]
+  - slug: pcfx
+    display_name: "NEC PC-FX"
+    screenscraper_id: 72
+    igdb_platform_id: 274
+    esde_aliases: ["pcfx"]
+    libretro_names: ["NEC - PC-FX"]
+    launchbox_platforms: ["NEC PC-FX"]
+
+  # SNK
+  - slug: neogeo
+    display_name: "SNK Neo Geo"
+    screenscraper_id: 142
+    igdb_platform_id: 80
+    esde_aliases: ["neogeo", "neogeo-aes", "neogeo-mvs"]
+    libretro_names: ["SNK - Neo Geo"]
+    launchbox_platforms: ["SNK Neo Geo AES", "SNK Neo Geo MVS"]
+  - slug: neogeocd
+    display_name: "SNK Neo Geo CD"
+    screenscraper_id: 70
+    igdb_platform_id: 136
+    esde_aliases: ["neogeocd", "neocd"]
+    libretro_names: ["SNK - Neo Geo CD"]
+    launchbox_platforms: ["SNK Neo Geo CD"]
+  - slug: ngp
+    display_name: "SNK Neo Geo Pocket"
+    screenscraper_id: 25
+    igdb_platform_id: 119
+    esde_aliases: ["ngp"]
+    libretro_names: ["SNK - Neo Geo Pocket"]
+    launchbox_platforms: ["SNK Neo Geo Pocket"]
+  - slug: ngpc
+    display_name: "SNK Neo Geo Pocket Color"
+    screenscraper_id: 82
+    igdb_platform_id: 120
+    esde_aliases: ["ngpc"]
+    libretro_names: ["SNK - Neo Geo Pocket Color"]
+    launchbox_platforms: ["SNK Neo Geo Pocket Color"]
+
+  # Atari
+  - slug: atari2600
+    display_name: "Atari 2600"
+    screenscraper_id: 26
+    igdb_platform_id: 59
+    esde_aliases: ["atari2600", "2600"]
+    libretro_names: ["Atari - 2600"]
+    launchbox_platforms: ["Atari 2600"]
+  - slug: atari5200
+    display_name: "Atari 5200"
+    screenscraper_id: 40
+    igdb_platform_id: 66
+    esde_aliases: ["atari5200", "5200"]
+    libretro_names: ["Atari - 5200"]
+    launchbox_platforms: ["Atari 5200"]
+  - slug: atari7800
+    display_name: "Atari 7800"
+    screenscraper_id: 41
+    igdb_platform_id: 60
+    esde_aliases: ["atari7800", "7800"]
+    libretro_names: ["Atari - 7800"]
+    launchbox_platforms: ["Atari 7800"]
+  - slug: atarilynx
+    display_name: "Atari Lynx"
+    screenscraper_id: 28
+    igdb_platform_id: 61
+    esde_aliases: ["atarilynx", "lynx"]
+    libretro_names: ["Atari - Lynx"]
+    launchbox_platforms: ["Atari Lynx"]
+  - slug: atarijaguar
+    display_name: "Atari Jaguar"
+    screenscraper_id: 27
+    igdb_platform_id: 62
+    esde_aliases: ["atarijaguar", "jaguar"]
+    libretro_names: ["Atari - Jaguar"]
+    launchbox_platforms: ["Atari Jaguar"]
+  - slug: atarijaguarcd
+    display_name: "Atari Jaguar CD"
+    screenscraper_id: 171
+    igdb_platform_id: 410
+    esde_aliases: ["atarijaguarcd", "jaguarcd"]
+    libretro_names: ["Atari - Jaguar CD"]
+    launchbox_platforms: ["Atari Jaguar CD"]
+  - slug: atari800
+    display_name: "Atari 800"
+    screenscraper_id: 43
+    igdb_platform_id: 65
+    esde_aliases: ["atari800", "atarixe"]
+    libretro_names: ["Atari - 8-bit"]
+    launchbox_platforms: ["Atari 800"]
+  - slug: atarist
+    display_name: "Atari ST"
+    screenscraper_id: 42
+    igdb_platform_id: 63
+    esde_aliases: ["atarist"]
+    libretro_names: ["Atari - ST"]
+    launchbox_platforms: ["Atari ST"]
+
+  # Bandai / Other Handhelds & Consoles
+  - slug: wonderswan
+    display_name: "Bandai WonderSwan"
+    screenscraper_id: 45
+    igdb_platform_id: 57
+    esde_aliases: ["wonderswan", "ws"]
+    libretro_names: ["Bandai - WonderSwan"]
+    launchbox_platforms: ["WonderSwan"]
+  - slug: wonderswancolor
+    display_name: "Bandai WonderSwan Color"
+    screenscraper_id: 46
+    igdb_platform_id: 123
+    esde_aliases: ["wonderswancolor", "wsc"]
+    libretro_names: ["Bandai - WonderSwan Color"]
+    launchbox_platforms: ["WonderSwan Color"]
+  - slug: 3do
+    display_name: "3DO Interactive Multiplayer"
+    screenscraper_id: 29
+    igdb_platform_id: 50
+    esde_aliases: ["3do"]
+    libretro_names: ["The 3DO Company - 3DO"]
+    launchbox_platforms: ["3DO Interactive Multiplayer"]
+  - slug: cdi
+    display_name: "Philips CD-i"
+    screenscraper_id: 133
+    igdb_platform_id: 117
+    esde_aliases: ["cdi"]
+    libretro_names: ["Philips - CD-i"]
+    launchbox_platforms: ["Philips CD-i"]
+  - slug: colecovision
+    display_name: "ColecoVision"
+    screenscraper_id: 48
+    igdb_platform_id: 68
+    esde_aliases: ["colecovision", "coleco"]
+    libretro_names: ["Coleco - ColecoVision"]
+    launchbox_platforms: ["ColecoVision"]
+  - slug: intellivision
+    display_name: "Mattel Intellivision"
+    screenscraper_id: 115
+    igdb_platform_id: 67
+    esde_aliases: ["intellivision", "intv"]
+    libretro_names: ["Mattel - Intellivision"]
+    launchbox_platforms: ["Mattel Intellivision"]
+  - slug: odyssey2
+    display_name: "Magnavox Odyssey 2 / Videopac"
+    screenscraper_id: 104
+    igdb_platform_id: 133
+    esde_aliases: ["odyssey2", "videopac"]
+    libretro_names: ["Magnavox - Odyssey2"]
+    launchbox_platforms: ["Magnavox Odyssey 2"]
+  - slug: vectrex
+    display_name: "GCE Vectrex"
+    screenscraper_id: 102
+    igdb_platform_id: 70
+    esde_aliases: ["vectrex"]
+    libretro_names: ["GCE - Vectrex"]
+    launchbox_platforms: ["GCE Vectrex"]
+  - slug: channelf
+    display_name: "Fairchild Channel F"
+    screenscraper_id: 80
+    igdb_platform_id: 127
+    esde_aliases: ["channelf"]
+    libretro_names: ["Fairchild - Channel F"]
+    launchbox_platforms: ["Fairchild Channel F"]
+  - slug: supervision
+    display_name: "Watara Supervision"
+    screenscraper_id: 207
+    igdb_platform_id: 416
+    esde_aliases: ["supervision"]
+    libretro_names: ["Watara - Supervision"]
+    launchbox_platforms: ["Watara Supervision"]
+  - slug: pico8
+    display_name: "PICO-8"
+    screenscraper_id: 234
+    igdb_platform_id: 0
+    esde_aliases: ["pico8", "pico-8"]
+    libretro_names: ["PICO-8"]
+    launchbox_platforms: ["PICO-8"]
+
+  # Arcade
+  - slug: arcade
+    display_name: "Arcade"
+    screenscraper_id: 75
+    igdb_platform_id: 52
+    esde_aliases: ["arcade", "mame", "fbneo", "fba", "cps", "cps1", "cps2", "cps3", "daphne"]
+    libretro_names: ["MAME", "MAME 2003-Plus", "FBNeo - Arcade Games"]
+    launchbox_platforms: ["Arcade"]
+
+  # Classic Computers
+  - slug: dos
+    display_name: "MS-DOS"
+    screenscraper_id: 135
+    igdb_platform_id: 13
+    esde_aliases: ["dos", "pc"]
+    libretro_names: ["DOS"]
+    launchbox_platforms: ["MS-DOS"]
+  - slug: windows
+    display_name: "Microsoft Windows"
+    screenscraper_id: 138
+    igdb_platform_id: 6
+    esde_aliases: ["windows", "pc-win"]
+    libretro_names: ["Windows"]
+    launchbox_platforms: ["Windows"]
+  - slug: scummvm
+    display_name: "ScummVM"
+    screenscraper_id: 123
+    igdb_platform_id: 13
+    esde_aliases: ["scummvm"]
+    libretro_names: ["ScummVM"]
+    launchbox_platforms: ["ScummVM"]
+  - slug: amiga
+    display_name: "Commodore Amiga"
+    screenscraper_id: 64
+    igdb_platform_id: 16
+    esde_aliases: ["amiga", "amiga500", "amiga1200"]
+    libretro_names: ["Commodore - Amiga"]
+    launchbox_platforms: ["Commodore Amiga"]
+  - slug: amigacd32
+    display_name: "Commodore Amiga CD32"
+    screenscraper_id: 130
+    igdb_platform_id: 114
+    esde_aliases: ["amigacd32", "cd32"]
+    libretro_names: ["Commodore - CD32"]
+    launchbox_platforms: ["Commodore Amiga CD32"]
+  - slug: c64
+    display_name: "Commodore 64"
+    screenscraper_id: 66
+    igdb_platform_id: 15
+    esde_aliases: ["c64"]
+    libretro_names: ["Commodore - 64"]
+    launchbox_platforms: ["Commodore 64"]
+  - slug: vic20
+    display_name: "Commodore VIC-20"
+    screenscraper_id: 73
+    igdb_platform_id: 71
+    esde_aliases: ["vic20"]
+    libretro_names: ["Commodore - VIC-20"]
+    launchbox_platforms: ["Commodore VIC-20"]
+  - slug: msx
+    display_name: "Microsoft MSX"
+    screenscraper_id: 113
+    igdb_platform_id: 27
+    esde_aliases: ["msx", "msx1"]
+    libretro_names: ["Microsoft - MSX"]
+    launchbox_platforms: ["Microsoft MSX"]
+  - slug: msx2
+    display_name: "Microsoft MSX2"
+    screenscraper_id: 116
+    igdb_platform_id: 53
+    esde_aliases: ["msx2"]
+    libretro_names: ["Microsoft - MSX2"]
+    launchbox_platforms: ["Microsoft MSX2"]
+  - slug: zxspectrum
+    display_name: "Sinclair ZX Spectrum"
+    screenscraper_id: 76
+    igdb_platform_id: 26
+    esde_aliases: ["zxspectrum", "spectrum"]
+    libretro_names: ["Sinclair - ZX Spectrum"]
+    launchbox_platforms: ["Sinclair ZX Spectrum"]
+  - slug: amstradcpc
+    display_name: "Amstrad CPC"
+    screenscraper_id: 65
+    igdb_platform_id: 25
+    esde_aliases: ["amstradcpc", "cpc"]
+    libretro_names: ["Amstrad - CPC"]
+    launchbox_platforms: ["Amstrad CPC"]
+  - slug: apple2
+    display_name: "Apple II"
+    screenscraper_id: 86
+    igdb_platform_id: 75
+    esde_aliases: ["apple2", "appleii"]
+    libretro_names: ["Apple - II"]
+    launchbox_platforms: ["Apple II"]
+  - slug: x68000
+    display_name: "Sharp X68000"
+    screenscraper_id: 79
+    igdb_platform_id: 121
+    esde_aliases: ["x68000"]
+    libretro_names: ["Sharp - X68000"]
+    launchbox_platforms: ["Sharp X68000"]
+  - slug: pc88
+    display_name: "NEC PC-8801"
+    screenscraper_id: 221
+    igdb_platform_id: 125
+    esde_aliases: ["pc88"]
+    libretro_names: ["NEC - PC-8801"]
+    launchbox_platforms: ["NEC PC-8801"]
+  - slug: pc98
+    display_name: "NEC PC-9801"
+    screenscraper_id: 208
+    igdb_platform_id: 149
+    esde_aliases: ["pc98"]
+    libretro_names: ["NEC - PC-9801"]
+    launchbox_platforms: ["NEC PC-9801"]
+  - slug: fmtowns
+    display_name: "Fujitsu FM Towns"
+    screenscraper_id: 253
+    igdb_platform_id: 118
+    esde_aliases: ["fmtowns"]
+    libretro_names: ["Fujitsu - FM Towns"]
+    launchbox_platforms: ["Fujitsu FM Towns Marty"]
+  - slug: bbcmicro
+    display_name: "Acorn BBC Micro"
+    screenscraper_id: 37
+    igdb_platform_id: 69
+    esde_aliases: ["bbcmicro"]
+    libretro_names: ["Acorn - BBC Micro"]
+    launchbox_platforms: ["BBC Microcomputer System"]
+  - slug: trs-80
+    display_name: "Tandy TRS-80"
+    screenscraper_id: 144
+    igdb_platform_id: 126
+    esde_aliases: ["trs-80", "coco"]
+    libretro_names: ["Tandy - TRS-80"]
+    launchbox_platforms: ["Tandy TRS-80"]

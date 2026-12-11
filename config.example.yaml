@@ -1,0 +1,87 @@
+# RetroCache Configuration Example
+# Copy to config.yaml and customize, or override via RETROCACHE_* environment variables.
+
+server:
+  listen_addr: ":8080"
+  # Optional explicit public URL for rewritten media links (e.g. "http://192.168.1.40:8080").
+  # If empty, derived dynamically from validated request Host/TLS (and X-Forwarded-* for trusted proxies).
+  public_base_url: ""
+  trusted_proxies: []
+  cors_allowed_origins: []
+  # Required to enable mutating /v1/admin/* endpoints (closed by default when empty).
+  api_key: ""
+  refresh_cooldown: "5m"
+  log_format: "text"   # "text" or "json"
+  log_level: "info"    # "debug", "info", "warn", "error"
+
+storage:
+  db_path: "./data/retrocache.db"
+  media_dir: "./media"
+  hit_flush_interval: "5s"
+  cleanup_interval: "15m"
+  media_policies:
+    image:
+      enabled: true
+      max_bytes: 53687091200      # 50 GiB
+      max_file_bytes: 26214400    # 25 MiB
+      eviction: "lru"
+    video:
+      enabled: true
+      max_bytes: 107374182400     # 100 GiB
+      max_file_bytes: 268435456   # 256 MiB
+      eviction: "lru"
+    manual:
+      enabled: true
+      max_bytes: 21474836480      # 20 GiB
+      max_file_bytes: 104857600   # 100 MiB
+      eviction: "lru"
+
+screenscraper:
+  devid: ""
+  devpassword: ""
+  softname: "retrocache"
+  ssid: ""
+  sspassword: ""
+  # "server_preferred" uses server credentials (falling back to client creds) and scrubs media URLs.
+  # "client_passthrough" forwards client creds (requires server creds if scrub_media_urls is true).
+  credential_mode: "server_preferred"
+  max_threads: 2
+  max_rpm: 60
+  daily_quota_reserve_pct: 20
+  # Advertised maxthreads in ssuserInfos.php so LAN scrapers hit local cache in parallel
+  # while RetroCache caps real upstream cache misses to max_threads.
+  advertise_max_threads: 8
+  preferred_regions: ["us", "wor", "eu", "ss", "jp"]
+  preferred_languages: ["en"]
+  negative_cache_rom_ttl: "24h"
+  negative_cache_media_ttl: "168h"
+  list_cache_ttl: "720h"
+  search_cache_ttl: "720h"
+  user_info_cache_ttl: "5m"
+  # "prefer_prewarm" | "on_quota_exceeded" | "never"
+  synthesize_mode: "prefer_prewarm"
+  # Under prefer_prewarm, require cached media before short-circuiting online ScreenScraper lookups
+  # so barebones DAT-only entries still fetch artwork when online.
+  prefer_prewarm_require_media: true
+
+freshness:
+  # Games released on or before this year (and not on mutable_systems) are treated as immutable.
+  immutable_cutoff_year: 2015
+  mutable_systems: ["switch", "ps4", "ps5", "xboxone", "xboxseries", "pc", "windows"]
+  recent_title_ttl: "720h"
+  stale_while_revalidate: true
+
+mitm:
+  # Optional transparent MITM proxy (Phase 4) - disabled by default.
+  enabled: false
+  connect_listen_addr: ":8888"
+  dns_tls_listen_addr: ":8443"
+  ca_dir: "./data/ca"
+  intercept_domains:
+    - "api.screenscraper.fr"
+    - "www.screenscraper.fr"
+    - "neoclone.screenscraper.fr"
+    - "media.screenscraper.fr"
+    - "screenscraper.fr"
+  allow_passthrough: false
+  upstream_dns: ""

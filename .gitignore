@@ -1,0 +1,26 @@
+# Binaries & build outputs
+/retrocache
+/bin/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local config & secrets
+config.yaml
+config.local.yaml
+.env
+.env.*
+
+# Runtime data & media caches
+/data/
+/media/
+*.db
+*.db-wal
+*.db-shm
+*.tar.zst
+
+# Editor & OS
+.DS_Store
+.vscode/
+.idea/

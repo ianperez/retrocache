@@ -1,0 +1,373 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/ianperez/retrocache/internal/config"
+	"github.com/ianperez/retrocache/internal/storage"
+	"github.com/ianperez/retrocache/internal/upstream"
+)
+
+const (
+	maxBatchItems         = 200
+	maxBatchBodyBytes     = 1 << 20 // 1 MiB
+	maxBatchInlineFetches = 10
+)
+
+// GameMediaSummary annotates cached game media with both ScreenScraper slugs and ES-DE aliases.
+type GameMediaSummary struct {
+	MediaType   string `json:"media_type"`
+	ESDEAlias   string `json:"esde_alias,omitempty"`
+	Category    string `json:"category"`
+	Region      string `json:"region,omitempty"`
+	ContentType string `json:"content_type"`
+	SizeBytes   int64  `json:"size_bytes"`
+	SHA256      string `json:"sha256"`
+	URL         string `json:"url"`
+}
+
+// GameDetailResponse combines canonical game metadata with its cached media summary.
+type GameDetailResponse struct {
+	*storage.Game
+	Media []GameMediaSummary `json:"media"`
+}
+
+type batchLookupRequest struct {
+	Fetch bool             `json:"fetch"`
+	Items []batchLookupItem `json:"items"`
+}
+
+type batchLookupItem struct {
+	System          string `json:"system"`
+	CRC32           string `json:"crc32"`
+	MD5             string `json:"md5"`
+	SHA1            string `json:"sha1"`
+	Filename        string `json:"filename"`
+	Size            int64  `json:"size"`
+	ScreenScraperID int64  `json:"screenscraper_id"`
+}
+
+type batchLookupResult struct {
+	Status      string              `json:"status"` // "hit" | "miss" | "error"
+	CacheStatus string              `json:"cache_status,omitempty"`
+	Game        *GameDetailResponse `json:"game,omitempty"`
+	Error       *APIErrorBody       `json:"error,omitempty"`
+}
+
+type batchLookupResponse struct {
+	Results []batchLookupResult `json:"results"`
+}
+
+type searchResponse struct {
+	Items   []storage.Game `json:"items"`
+	Limit   int            `json:"limit"`
+	Offset  int            `json:"offset"`
+	HasMore bool           `json:"has_more"`
+}
+
+func (s *Server) handleGameLookup(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	lq := storage.LookupQuery{
+		SystemSlug:  q.Get("system"),
+		CRC32:       firstNonEmpty(q.Get("crc32"), q.Get("crc")),
+		MD5:         q.Get("md5"),
+		SHA1:        q.Get("sha1"),
+		RomFilename: firstNonEmpty(q.Get("filename"), q.Get("romnom")),
+	}
+	if sz, err := strconv.ParseInt(firstNonEmpty(q.Get("size"), q.Get("romtaille")), 10, 64); err == nil && sz > 0 {
+		lq.RomSize = sz
+	}
+	if ssID, err := strconv.ParseInt(firstNonEmpty(q.Get("screenscraper_id"), q.Get("jeuid")), 10, 64); err == nil && ssID > 0 {
+		lq.ScreenScraperID = ssID
+	}
+
+	if lq.ScreenScraperID == 0 && lq.CRC32 == "" && lq.MD5 == "" && lq.SHA1 == "" && lq.RomFilename == "" {
+		writeAPIError(w, http.StatusBadRequest, "missing_query", "provide at least one of sha1, md5, crc32, filename, or screenscraper_id", 0)
+		return
+	}
+
+	allowFetch := parseBoolDefault(q.Get("fetch"), false)
+	forceRefresh := parseBoolDefault(q.Get("refresh"), false) || strings.Contains(strings.ToLower(r.Header.Get("Cache-Control")), "no-cache")
+
+	game, cacheStatus, err := s.ss.LookupGameV1(r.Context(), lq, allowFetch, forceRefresh)
+	if err != nil {
+		if qErr, ok := upstream.IsQuotaCircuitOpen(err); ok {
+			writeAPIError(w, http.StatusServiceUnavailable, "quota_exceeded", qErr.Error(), max(1, int64(qErr.RetryAfter.Seconds())))
+			return
+		}
+		writeAPIError(w, http.StatusBadGateway, "upstream_error", err.Error(), 0)
+		return
+	}
+	if game == nil {
+		w.Header().Set("X-RetroCache", "MISS")
+		writeAPIError(w, http.StatusNotFound, "not_found", "game not found in cache", 0)
+		return
+	}
+
+	detail, err := s.buildGameDetail(r, game)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		return
+	}
+	w.Header().Set("X-RetroCache", cacheStatus)
+	writeJSONWithETag(w, r, http.StatusOK, detail)
+}
+
+func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBatchBodyBytes)
+	var req batchLookupRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", fmt.Sprintf("invalid request body: %v", err), 0)
+		return
+	}
+	if len(req.Items) == 0 {
+		writeAPIError(w, http.StatusBadRequest, "empty_batch", "items must contain at least 1 entry", 0)
+		return
+	}
+	if len(req.Items) > maxBatchItems {
+		writeAPIError(w, http.StatusBadRequest, "batch_too_large", fmt.Sprintf("maximum %d items per batch", maxBatchItems), 0)
+		return
+	}
+
+	queries := make([]storage.LookupQuery, len(req.Items))
+	for i, item := range req.Items {
+		slug := item.System
+		if resolved, ok := s.systems.ResolveSlug(slug); ok {
+			slug = resolved
+		}
+		queries[i] = storage.LookupQuery{
+			ScreenScraperID: item.ScreenScraperID,
+			SystemSlug:      slug,
+			CRC32:           item.CRC32,
+			MD5:             item.MD5,
+			SHA1:            item.SHA1,
+			RomSize:         item.Size,
+			RomFilename:     item.Filename,
+		}
+	}
+
+	// Execute all local cache lookups in a single read-only SQLite transaction.
+	games, err := s.store.LookupGamesBatch(r.Context(), queries)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		return
+	}
+
+	results := make([]batchLookupResult, len(req.Items))
+	inlineFetches := 0
+
+	for i, g := range games {
+		if g != nil {
+			detail, derr := s.buildGameDetail(r, g)
+			if derr != nil {
+				results[i] = batchLookupResult{
+					Status: "error",
+					Error:  &APIErrorBody{Code: "storage_error", Message: derr.Error()},
+				}
+				continue
+			}
+			results[i] = batchLookupResult{
+				Status:      "hit",
+				CacheStatus: "HIT",
+				Game:        detail,
+			}
+			continue
+		}
+
+		// Cache miss: optionally fetch up to maxBatchInlineFetches items inline if req.Fetch is true.
+		if req.Fetch && inlineFetches < maxBatchInlineFetches {
+			inlineFetches++
+			fetched, status, ferr := s.ss.LookupGameV1(r.Context(), queries[i], true, false)
+			if ferr != nil {
+				code := "upstream_error"
+				var retry int64
+				if qErr, ok := upstream.IsQuotaCircuitOpen(ferr); ok {
+					code = "quota_exceeded"
+					retry = max(1, int64(qErr.RetryAfter.Seconds()))
+				}
+				results[i] = batchLookupResult{
+					Status: "error",
+					Error:  &APIErrorBody{Code: code, Message: ferr.Error(), RetryAfterSeconds: retry},
+				}
+				continue
+			}
+			if fetched != nil {
+				detail, _ := s.buildGameDetail(r, fetched)
+				results[i] = batchLookupResult{
+					Status:      "hit",
+					CacheStatus: status,
+					Game:        detail,
+				}
+				continue
+			}
+		}
+
+		results[i] = batchLookupResult{
+			Status:      "miss",
+			CacheStatus: "MISS",
+		}
+	}
+
+	writeJSON(w, http.StatusOK, batchLookupResponse{Results: results})
+}
+
+func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	queryStr := strings.TrimSpace(q.Get("q"))
+	if queryStr == "" {
+		writeAPIError(w, http.StatusBadRequest, "missing_query", "q parameter is required", 0)
+		return
+	}
+
+	systemSlug := q.Get("system")
+	if systemSlug != "" {
+		if resolved, ok := s.systems.ResolveSlug(systemSlug); ok {
+			systemSlug = resolved
+		}
+	}
+
+	limit := 25
+	if lStr := q.Get("limit"); lStr != "" {
+		if n, err := strconv.Atoi(lStr); err == nil {
+			limit = n
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	offset := 0
+	if oStr := q.Get("offset"); oStr != "" {
+		if n, err := strconv.Atoi(oStr); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+
+	items, hasMore, err := s.store.SearchGames(r.Context(), queryStr, systemSlug, limit, offset)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "search_error", err.Error(), 0)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, searchResponse{
+		Items:   items,
+		Limit:   limit,
+		Offset:  offset,
+		HasMore: hasMore,
+	})
+}
+
+func (s *Server) handleGetGame(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeAPIError(w, http.StatusBadRequest, "invalid_id", "game id must be a positive integer", 0)
+		return
+	}
+
+	game, err := s.store.GetGameByID(r.Context(), id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		return
+	}
+	if game == nil {
+		writeAPIError(w, http.StatusNotFound, "not_found", "game not found", 0)
+		return
+	}
+
+	detail, err := s.buildGameDetail(r, game)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		return
+	}
+	w.Header().Set("X-RetroCache", "HIT")
+	writeJSONWithETag(w, r, http.StatusOK, detail)
+}
+
+func (s *Server) handleGetGameMedia(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeAPIError(w, http.StatusBadRequest, "invalid_id", "game id must be a positive integer", 0)
+		return
+	}
+	mediaType := strings.TrimSpace(r.PathValue("type"))
+	if mediaType == "" || strings.Contains(mediaType, "/") || strings.Contains(mediaType, "..") {
+		writeAPIError(w, http.StatusBadRequest, "invalid_media_type", "invalid media type", 0)
+		return
+	}
+
+	game, err := s.store.GetGameByID(r.Context(), id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		return
+	}
+	if game == nil {
+		writeAPIError(w, http.StatusNotFound, "not_found", "game not found", 0)
+		return
+	}
+
+	// Default fetch=true when screenscraper_id is known so cold /v1/games/{id}/media/{type} calls work seamlessly.
+	defaultFetch := game.ScreenScraperID != nil && *game.ScreenScraperID > 0
+	allowFetch := parseBoolDefault(r.URL.Query().Get("fetch"), defaultFetch)
+	region := r.URL.Query().Get("region")
+
+	s.ss.ServeGameMediaV1(w, r, game, mediaType, region, allowFetch)
+}
+
+func (s *Server) buildGameDetail(r *http.Request, g *storage.Game) (*GameDetailResponse, error) {
+	assets, err := s.cas.ListGameMedia(r.Context(), g.ID)
+	if err != nil {
+		return nil, err
+	}
+	mediaList := make([]GameMediaSummary, 0, len(assets))
+	for _, a := range assets {
+		if a.StatusCode != http.StatusOK || a.Blob == nil {
+			continue
+		}
+		urlPath := fmt.Sprintf("/v1/games/%d/media/%s", g.ID, a.MediaType)
+		if a.Region != "" {
+			urlPath += "?region=" + a.Region
+		}
+		mediaList = append(mediaList, GameMediaSummary{
+			MediaType:   a.MediaType,
+			ESDEAlias:   config.ESDEMediaAlias(a.MediaType),
+			Category:    a.Blob.MediaCategory,
+			Region:      a.Region,
+			ContentType: a.Blob.ContentType,
+			SizeBytes:   a.Blob.SizeBytes,
+			SHA256:      a.Blob.SHA256,
+			URL:         urlPath,
+		})
+	}
+	return &GameDetailResponse{
+		Game:  g,
+		Media: mediaList,
+	}, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func parseBoolDefault(raw string, def bool) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(s)
+	if err != nil {
+		return def
+	}
+	return b
+}

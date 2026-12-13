@@ -3,7 +3,7 @@
 A lightweight, self-hosted retro game metadata caching proxy and multi-source aggregator written in Go.
 
 - **License**: `AGPL-3.0-or-later` (see [LICENSE](./LICENSE))
-- **Status**: Milestone 1 (Phases 1–2) implemented — ScreenScraper API v2 reverse proxy, extensionless CAS media cache with LRU eviction, SQLite WAL + FTS5 canonical index, and unified `/v1/*` REST API.
+- **Status**: Phases 1–3 implemented — ScreenScraper API v2 reverse proxy, extensionless CAS media cache with LRU eviction, SQLite WAL + FTS5 canonical index, unified `/v1/*` REST API, open-dataset/ES-DE/Skyscraper pre-warmers, safe-by-default `.tar.zst` snapshots, and quota-aware background trickle pre-warming.
 
 ## Quick Start
 
@@ -47,6 +47,29 @@ cp config.example.yaml config.yaml
 - `GET /v1/games/{id}`
 - `GET /v1/games/{id}/media/{type}` (supports both ScreenScraper slugs like `box-2D` and ES-DE folder aliases like `covers`, `screenshots`, `marquees`, `miximages`, `manuals`, `videos`)
 - `POST /v1/admin/sweep` (requires `X-API-Key` or `Authorization: Bearer`)
+- `POST /v1/admin/prewarm`, `GET /v1/admin/prewarm`, `DELETE /v1/admin/prewarm` (quota-aware background trickle pre-warmer; requires `X-API-Key` or `Authorization: Bearer`)
+
+## Pre-Warming & Portable Snapshots (Phase 3)
+
+```bash
+# 1. Import Libretro .dat / .rdb ROM hashes & metadata
+./retrocache import libretro --path /path/to/libretro-database/metadat
+
+# 2. Enrich with LaunchBox public Metadata.zip / Metadata.xml
+./retrocache import launchbox --download
+# or from a local file:
+./retrocache import launchbox --file /path/to/Metadata.zip
+
+# 3. Ingest an existing ES-DE (gamelist.xml + downloaded_media) or Skyscraper cache
+./retrocache import esde --esde-dir /path/to/ES-DE --roms-dir /path/to/roms
+
+# 4. Export/import portable .tar.zst snapshots (excludes ScreenScraper data by default)
+./retrocache snapshot export -o seed.tar.zst
+./retrocache snapshot import -i seed.tar.zst
+
+# 5. Quota-aware PriorityLow background trickle pre-warmer
+./retrocache prewarm --missing-db --media box-2D,ss,wheel
+```
 
 ## Development & Tests
 

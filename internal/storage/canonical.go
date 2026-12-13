@@ -119,10 +119,11 @@ type StorageStats struct {
 }
 
 var (
-	parenTagRe     = regexp.MustCompile(`\s*[\(\[][^\)\]]*[\)\]]`)
-	nonAlnumRe     = regexp.MustCompile(`[^a-z0-9]+`)
-	leadingYearRe  = regexp.MustCompile(`^(\d{4})`)
-	ftsWhitespaceRe = regexp.MustCompile(`\s+`)
+	parenTagRe        = regexp.MustCompile(`\s*[\(\[][^\)\]]*[\)\]]`)
+	trailingArticleRe = regexp.MustCompile(`(?i)^(.+?),\s*(the|a|an)(?:\s*$|(\s+-\s+|\s*:\s*)(.*))$`)
+	nonAlnumRe        = regexp.MustCompile(`[^a-z0-9]+`)
+	leadingYearRe     = regexp.MustCompile(`^(\d{4})`)
+	ftsWhitespaceRe   = regexp.MustCompile(`\s+`)
 
 	genericFilenames = map[string]struct{}{
 		"disc1.bin": {}, "disc2.bin": {}, "disc3.bin": {}, "disc4.bin": {},
@@ -185,9 +186,23 @@ func IsGenericFilename(filename string) bool {
 	return ok
 }
 
-// NormalizeTitle strips No-Intro/Redump region & revision tags and normalizes punctuation/case.
+// NormalizeTitle strips No-Intro/Redump region & revision tags, reorders anchored trailing
+// English articles (", The", ", A", ", An" at end-of-string or before " - " / ":"), and
+// normalizes punctuation/case so No-Intro DATs match LaunchBox/ScreenScraper titles cleanly.
 func NormalizeTitle(title string) string {
-	s := parenTagRe.ReplaceAllString(title, "")
+	s := strings.TrimSpace(parenTagRe.ReplaceAllString(title, ""))
+	if m := trailingArticleRe.FindStringSubmatch(s); len(m) == 5 {
+		mainPart := strings.TrimSpace(m[1])
+		art := strings.TrimSpace(m[2])
+		sep := m[3]
+		rest := strings.TrimSpace(m[4])
+		if mainPart != "" && !strings.HasPrefix(strings.ToLower(mainPart), strings.ToLower(art)+" ") {
+			s = art + " " + mainPart
+			if sep != "" && rest != "" {
+				s += " " + rest
+			}
+		}
+	}
 	s = strings.ToLower(strings.TrimSpace(s))
 	s = nonAlnumRe.ReplaceAllString(s, " ")
 	return strings.TrimSpace(s)
@@ -469,20 +484,26 @@ func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertG
 	inRank := sourceRank(in.Source)
 
 	shouldReplace := func(field, currentVal, newVal string) bool {
-		if strings.TrimSpace(newVal) == "" {
+		trimmedNew := strings.TrimSpace(newVal)
+		trimmedCur := strings.TrimSpace(currentVal)
+		if trimmedNew == "" {
 			return false
 		}
-		if strings.TrimSpace(currentVal) == "" {
+		if trimmedCur == "" {
 			return true
+		}
+		// Preserve existing open-source attribution if the higher-priority source supplies the same value.
+		if strings.EqualFold(trimmedCur, trimmedNew) {
+			return false
 		}
 		return inRank >= sourceRank(cur.FieldSources[field])
 	}
 
 	if shouldReplace("canonical_title", cur.CanonicalTitle, in.CanonicalTitle) {
 		cur.CanonicalTitle = in.CanonicalTitle
-		cur.NormalizedTitle = normTitle
 		cur.FieldSources["canonical_title"] = in.Source
 	}
+	cur.NormalizedTitle = NormalizeTitle(cur.CanonicalTitle)
 	if shouldReplace("description", cur.Description, in.Description) {
 		cur.Description = in.Description
 		cur.FieldSources["description"] = in.Source

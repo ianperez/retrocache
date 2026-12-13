@@ -55,6 +55,11 @@ func Open(ctx context.Context, dbPath string, systems *config.SystemRegistry) (*
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
 
+	if err := backfillNormalizedTitles(ctx, writeDB); err != nil {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("backfill normalized titles: %w", err)
+	}
+
 	if systems != nil {
 		if err := seedSystems(ctx, writeDB, systems); err != nil {
 			_ = writeDB.Close()
@@ -168,6 +173,68 @@ func runMigrations(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+// backfillNormalizedTitles runs a tracked one-time Go migration so pre-existing rows whose
+// normalized_title predates anchored trailing-article reordering match newly imported records.
+func backfillNormalizedTitles(ctx context.Context, db *sql.DB) error {
+	const version = "go_002_backfill_normalized_title"
+	var exists int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, version).Scan(&exists); err != nil {
+		return err
+	}
+	if exists > 0 {
+		return nil
+	}
+
+	rows, err := db.QueryContext(ctx, `SELECT id, canonical_title, normalized_title FROM games`)
+	if err != nil {
+		return err
+	}
+	type fix struct {
+		id   int64
+		norm string
+	}
+	var updates []fix
+	for rows.Next() {
+		var id int64
+		var title, curNorm string
+		if err := rows.Scan(&id, &title, &curNorm); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if want := NormalizeTitle(title); want != curNorm {
+			updates = append(updates, fix{id: id, norm: want})
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if len(updates) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `UPDATE games SET normalized_title = ? WHERE id = ?`)
+		if err != nil {
+			return err
+		}
+		for _, u := range updates {
+			if _, err := stmt.ExecContext(ctx, u.norm, u.id); err != nil {
+				_ = stmt.Close()
+				return err
+			}
+		}
+		_ = stmt.Close()
+	}
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, version, time.Now().UTC().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func seedSystems(ctx context.Context, db *sql.DB, reg *config.SystemRegistry) error {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/ianperez/retrocache/internal/config"
 	"github.com/ianperez/retrocache/internal/logging"
+	"github.com/ianperez/retrocache/internal/prewarm"
 	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
@@ -27,6 +28,7 @@ type Server struct {
 	systems *config.SystemRegistry
 	ss      *screenscraper.Service
 	quota   *upstream.QuotaGuard
+	trickle *prewarm.TrickleManager
 	logger  *slog.Logger
 	mux     *http.ServeMux
 }
@@ -60,6 +62,11 @@ func NewServer(
 	return s
 }
 
+// SetTrickleManager attaches a TrickleManager for /v1/admin/prewarm and /v1/stats reporting.
+func (s *Server) SetTrickleManager(tm *prewarm.TrickleManager) {
+	s.trickle = tm
+}
+
 func (s *Server) registerRoutes() {
 	// ScreenScraper API v2 Reverse Proxy & static /medias/* cache
 	s.mux.HandleFunc("/api2/", s.ss.ServeAPI2)
@@ -81,6 +88,9 @@ func (s *Server) registerRoutes() {
 	// Authenticated Admin endpoints (closed by default when server.api_key is empty)
 	s.mux.Handle("POST /v1/admin/sweep", s.requireAdminAuth(http.HandlerFunc(s.handleAdminSweep)))
 	s.mux.Handle("GET /v1/admin/status", s.requireAdminAuth(http.HandlerFunc(s.handleStats)))
+	s.mux.Handle("POST /v1/admin/prewarm", s.requireAdminAuth(http.HandlerFunc(s.handleAdminPrewarmStart)))
+	s.mux.Handle("GET /v1/admin/prewarm", s.requireAdminAuth(http.HandlerFunc(s.handleAdminPrewarmStatus)))
+	s.mux.Handle("DELETE /v1/admin/prewarm", s.requireAdminAuth(http.HandlerFunc(s.handleAdminPrewarmCancel)))
 }
 
 // Handler returns the root http.Handler wrapped with recovery, CORS, and structured access logging.

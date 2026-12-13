@@ -98,7 +98,7 @@ systems:
     screenscraper_id: 17
     igdb_platform_id: 37
     esde_aliases: ["n3ds", "3ds"]
-    libretro_names: ["Nintendo - Nintendo 3DS"]
+    libretro_names: ["Nintendo - Nintendo 3DS", "Nintendo - New Nintendo 3DS"]
     launchbox_platforms: ["Nintendo 3DS"]
   - slug: pokemini
     display_name: "Pokemon Mini"
@@ -112,7 +112,7 @@ systems:
     screenscraper_id: 52
     igdb_platform_id: 307
     esde_aliases: ["gameandwatch", "gw"]
-    libretro_names: ["Handheld Electronic Game"]
+    libretro_names: ["Handheld Electronic Game", "Nintendo - Game & Watch"]
     launchbox_platforms: ["Nintendo Game & Watch"]
 
   # Sega
@@ -260,7 +260,7 @@ systems:
     screenscraper_id: 31
     igdb_platform_id: 86
     esde_aliases: ["pcengine", "tg16", "pce"]
-    libretro_names: ["NEC - PC Engine - TurboGrafx 16"]
+    libretro_names: ["NEC - PC Engine - TurboGrafx 16", "NEC - PC Engine - TurboGrafx-16"]
     launchbox_platforms: ["NEC TurboGrafx-16", "NEC PC Engine"]
   - slug: pcenginecd
     display_name: "NEC PC Engine CD / TurboGrafx-CD"
@@ -362,7 +362,7 @@ systems:
     screenscraper_id: 43
     igdb_platform_id: 65
     esde_aliases: ["atari800", "atarixe"]
-    libretro_names: ["Atari - 8-bit"]
+    libretro_names: ["Atari - 8-bit", "Atari - 8-bit Family"]
     launchbox_platforms: ["Atari 800"]
   - slug: atarist
     display_name: "Atari ST"
@@ -501,7 +501,7 @@ systems:
     screenscraper_id: 66
     igdb_platform_id: 15
     esde_aliases: ["c64"]
-    libretro_names: ["Commodore - 64"]
+    libretro_names: ["Commodore - 64", "Commodore - Commodore 64"]
     launchbox_platforms: ["Commodore 64"]
   - slug: vic20
     display_name: "Commodore VIC-20"
@@ -557,14 +557,14 @@ systems:
     screenscraper_id: 221
     igdb_platform_id: 125
     esde_aliases: ["pc88"]
-    libretro_names: ["NEC - PC-8801"]
+    libretro_names: ["NEC - PC-8801", "NEC - PC-88"]
     launchbox_platforms: ["NEC PC-8801"]
   - slug: pc98
     display_name: "NEC PC-9801"
     screenscraper_id: 208
     igdb_platform_id: 149
     esde_aliases: ["pc98"]
-    libretro_names: ["NEC - PC-9801"]
+    libretro_names: ["NEC - PC-9801", "NEC - PC-98"]
     launchbox_platforms: ["NEC PC-9801"]
   - slug: fmtowns
     display_name: "Fujitsu FM Towns"

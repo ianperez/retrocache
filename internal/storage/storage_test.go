@@ -299,3 +299,76 @@ func TestMediaCASDedupValidationLRUAndConcurrency(t *testing.T) {
 	_ = store
 	_ = fmt.Sprint
 }
+
+func TestNormalizeTitleTrailingArticlesAndBackfillMigration(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"7th Saga, The (USA)", "the 7th saga"},
+		{"The 7th Saga", "the 7th saga"},
+		{"Legend of Zelda, The - A Link to the Past (USA)", "the legend of zelda a link to the past"},
+		{"The Legend of Zelda: A Link to the Past", "the legend of zelda a link to the past"},
+		{"Legend of Zelda, The: A Link to the Past", "the legend of zelda a link to the past"},
+		{"Boy and His Blob, A (USA)", "a boy and his blob"},
+		// Negative cases: appositive comma phrases and lists must NOT be mangled!
+		{"Dungeons & Dragons, A Tale of Wonder", "dungeons dragons a tale of wonder"},
+		{"Sonic, Knuckles & Tails", "sonic knuckles tails"},
+		{"The Legend of Zelda, The", "the legend of zelda the"},
+	}
+	for _, tc := range cases {
+		if got := storage.NormalizeTitle(tc.in); got != tc.want {
+			t.Fatalf("NormalizeTitle(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// Verify one-time backfill migration repairs pre-upgrade stale normalized_title rows on reopen!
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "backfill.db")
+	sysReg, err := config.LoadEmbeddedSystems()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	store, err := storage.Open(ctx, dbPath, sysReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gid, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "7th Saga, The (USA)",
+		Source:         "libretro",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate pre-upgrade DB state: stale normalized_title + backfill migration not yet applied.
+	if _, err := store.WriteDB().ExecContext(ctx, `UPDATE games SET normalized_title = '7th saga the' WHERE id = ?`, gid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.WriteDB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 'go_002_backfill_normalized_title'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+
+	// Re-open -> backfill runs automatically and repairs normalized_title!
+	reopened, err := storage.Open(ctx, dbPath, sysReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	// Now upserting LaunchBox "The 7th Saga" MUST merge onto gid instead of inserting a duplicate!
+	mergedID, err := reopened.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "The 7th Saga",
+		Description:    "Classic Enix RPG.",
+		Source:         "launchbox",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mergedID != gid {
+		t.Fatalf("expected LaunchBox 'The 7th Saga' to merge onto backfilled game %d, got new ID %d", gid, mergedID)
+	}
+}

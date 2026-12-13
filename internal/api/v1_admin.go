@@ -1,11 +1,15 @@
 package api
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/ianperez/retrocache/internal/prewarm"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
 )
@@ -19,6 +23,7 @@ type healthResponse struct {
 type statsResponse struct {
 	Storage *storage.StorageStats  `json:"storage"`
 	Quota   upstream.QuotaSnapshot `json:"quota"`
+	Prewarm *prewarm.TrickleStatus `json:"prewarm,omitempty"`
 }
 
 type sweepResponse struct {
@@ -48,10 +53,15 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
 		return
 	}
-	writeJSON(w, http.StatusOK, statsResponse{
+	resp := statsResponse{
 		Storage: st,
 		Quota:   s.quota.Snapshot(),
-	})
+	}
+	if s.trickle != nil {
+		ts := s.trickle.Status()
+		resp.Prewarm = &ts
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetCA(w http.ResponseWriter, r *http.Request) {
@@ -81,5 +91,48 @@ func (s *Server) handleAdminSweep(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sweepResponse{
 		ExpiredRowsPurged: purged,
 		BlobsEvicted:      evicted,
+	})
+}
+
+func (s *Server) handleAdminPrewarmStart(w http.ResponseWriter, r *http.Request) {
+	if s.trickle == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "prewarm_unavailable", "trickle pre-warm manager is not initialized", 0)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var req prewarm.TrickleRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", fmt.Sprintf("invalid prewarm payload: %v", err), 0)
+		return
+	}
+	status, err := s.trickle.Start(req)
+	if err != nil {
+		if errors.Is(err, prewarm.ErrTrickleAlreadyRunning) {
+			writeAPIError(w, http.StatusConflict, "already_running", err.Error(), 0)
+			return
+		}
+		writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error(), 0)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, status)
+}
+
+func (s *Server) handleAdminPrewarmStatus(w http.ResponseWriter, r *http.Request) {
+	if s.trickle == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "prewarm_unavailable", "trickle pre-warm manager is not initialized", 0)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.trickle.Status())
+}
+
+func (s *Server) handleAdminPrewarmCancel(w http.ResponseWriter, r *http.Request) {
+	if s.trickle == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "prewarm_unavailable", "trickle pre-warm manager is not initialized", 0)
+		return
+	}
+	canceled := s.trickle.Cancel()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"canceled": canceled,
+		"status":   s.trickle.Status(),
 	})
 }

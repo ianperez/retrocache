@@ -1056,6 +1056,212 @@ func (s *Service) ServeGameMediaV1(
 	})
 }
 
+// PrewarmResult summarizes one game pre-warm attempt.
+type PrewarmResult struct {
+	GameHit      bool
+	GameFetched  bool
+	MediaFetched int
+}
+
+// PrewarmGameLowPriority enriches a single game and any requested mediaTypes at PriorityLow,
+// strictly yielding to live client requests and propagating ErrQuotaCircuitOpen immediately.
+func (s *Service) PrewarmGameLowPriority(
+	ctx context.Context,
+	q storage.LookupQuery,
+	mediaTypes []string,
+) (PrewarmResult, error) {
+	var res PrewarmResult
+	if q.SystemSlug != "" {
+		if resolved, ok := s.systems.ResolveSlug(q.SystemSlug); ok {
+			q.SystemSlug = resolved
+		}
+	}
+
+	game, err := s.store.LookupGame(ctx, q)
+	if err != nil {
+		return res, err
+	}
+
+	alreadySSEnriched := game != nil && game.ProviderFetchedAt != nil && game.ProviderFetchedAt["screenscraper"] > 0
+	if alreadySSEnriched {
+		res.GameHit = true
+	} else {
+		vals := s.lookupQueryToSSValues(q)
+		if game != nil && game.ScreenScraperID != nil && *game.ScreenScraperID > 0 {
+			vals.Set("gameid", strconv.FormatInt(*game.ScreenScraperID, 10))
+		}
+		ck := buildNormalizedCacheKey("screenscraper", "jeuInfos", vals, "json")
+
+		// Respect existing non-expired negative 404 cache before spending upstream quota.
+		if raw, rerr := s.store.GetRawResponse(ctx, ck); rerr == nil && raw != nil && raw.StatusCode == http.StatusNotFound && !raw.IsExpired(s.nowFunc()) {
+			return res, nil
+		}
+
+		raw, ferr := s.fetchAndCacheJeuInfos(ctx, ck, vals, "json", upstream.PriorityLow)
+		if ferr != nil {
+			return res, ferr
+		}
+		if raw.StatusCode == http.StatusOK {
+			res.GameFetched = true
+			if raw.GameID != nil {
+				game, _ = s.store.GetGameByID(ctx, *raw.GameID)
+			} else {
+				game, _ = s.store.LookupGame(ctx, q)
+			}
+		} else {
+			return res, nil
+		}
+	}
+
+	if game == nil || game.ScreenScraperID == nil || *game.ScreenScraperID <= 0 || len(mediaTypes) == 0 {
+		return res, nil
+	}
+
+	ssSysID := s.resolveSSSystemID(game.SystemSlug)
+	jeuidStr := strconv.FormatInt(*game.ScreenScraperID, 10)
+	chosenRegion := ""
+	if len(s.cfg.ScreenScraper.PreferredRegions) > 0 {
+		chosenRegion = s.cfg.ScreenScraper.PreferredRegions[0]
+	}
+	now := s.nowFunc()
+
+	for _, rawMT := range mediaTypes {
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		ssMT := config.ResolveMediaType(rawMT)
+		if ssMT == "" {
+			continue
+		}
+		if existing, err := s.cas.FindGameMediaByType(ctx, game.ID, ssMT, s.cfg.ScreenScraper.PreferredRegions); err == nil && existing != nil && existing.Blob != nil {
+			continue
+		}
+
+		endpointFile := "mediaJeu.php"
+		endpointName := "mediaJeu"
+		if strings.HasPrefix(strings.ToLower(ssMT), "video") {
+			endpointFile = "mediaVideoJeu.php"
+			endpointName = "mediaVideoJeu"
+		}
+		mediaParam := ssMT
+		if chosenRegion != "" && !strings.Contains(ssMT, "(") {
+			mediaParam = fmt.Sprintf("%s(%s)", ssMT, chosenRegion)
+		}
+
+		inQ := url.Values{}
+		if ssSysID > 0 {
+			inQ.Set("systemeid", strconv.Itoa(ssSysID))
+		}
+		inQ.Set("jeuid", jeuidStr)
+		inQ.Set("media", mediaParam)
+
+		cacheKey := sha256Hex(strings.Join([]string{
+			"screenscraper", endpointName, inQ.Get("systemeid"), jeuidStr,
+			strings.ToLower(ssMT), strings.ToLower(chosenRegion), "", "", "",
+		}, "|"))
+		if neg, err := s.cas.LookupMediaAsset(ctx, cacheKey); err == nil && neg != nil && !neg.IsExpired(now) {
+			continue
+		}
+
+		cat := storage.ClassifyMediaCategory(endpointName, ssMT, "", "image")
+		pol := s.cfg.MediaPolicy(cat)
+		if !pol.Enabled {
+			continue
+		}
+
+		outParams, _ := s.client.BuildAuthParams(inQ)
+		targetURL := fmt.Sprintf("%s/%s?%s", strings.TrimRight(s.cfg.ScreenScraper.BaseURL, "/"), endpointFile, outParams.Encode())
+
+		timeout := 30 * time.Second
+		if cat == "video" {
+			timeout = 2 * time.Minute
+		} else if cat == "manual" {
+			timeout = 90 * time.Second
+		}
+		gid := game.ID
+
+		val, ferr := s.scheduler.Do(ctx, "media:"+cacheKey, upstream.PriorityLow, timeout, func(workCtx context.Context) (any, error) {
+			resp, err := s.client.OpenMediaStream(workCtx, targetURL)
+			if err != nil {
+				return nil, err
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode == http.StatusNotFound {
+				exp := now.Add(s.cfg.ScreenScraper.NegativeCacheMediaTTL.Duration).Unix()
+				neg := storage.MediaAsset{
+					CacheKey:       cacheKey,
+					GameID:         &gid,
+					Provider:       "screenscraper",
+					Endpoint:       endpointName,
+					ProviderGameID: jeuidStr,
+					MediaType:      ssMT,
+					Region:         chosenRegion,
+					StatusCode:     http.StatusNotFound,
+					FetchedAt:      now.Unix(),
+					ExpiresAt:      &exp,
+				}
+				_ = s.cas.PutNegativeMediaAsset(workCtx, neg)
+				return &neg, nil
+			}
+			if resp.StatusCode != http.StatusOK {
+				return &mediaUpstreamError{status: resp.StatusCode}, nil
+			}
+
+			actualCat := storage.ClassifyMediaCategory(endpointName, ssMT, resp.Header.Get("Content-Type"), cat)
+			actualPol := s.cfg.MediaPolicy(actualCat)
+			if !actualPol.Enabled {
+				return nil, nil
+			}
+			committed, err := s.cas.CommitMediaFromReader(
+				workCtx,
+				resp.Body,
+				resp.Header.Get("Content-Type"),
+				actualPol.MaxFileBytes,
+				actualCat,
+				storage.MetaCommitInfo{
+					CacheKey:       cacheKey,
+					GameID:         &gid,
+					Provider:       "screenscraper",
+					Endpoint:       endpointName,
+					ProviderGameID: jeuidStr,
+					MediaType:      ssMT,
+					Region:         chosenRegion,
+				},
+			)
+			if errors.Is(err, storage.ErrMediaNotFoundBody) {
+				exp := now.Add(s.cfg.ScreenScraper.NegativeCacheMediaTTL.Duration).Unix()
+				neg := storage.MediaAsset{
+					CacheKey:       cacheKey,
+					GameID:         &gid,
+					Provider:       "screenscraper",
+					Endpoint:       endpointName,
+					ProviderGameID: jeuidStr,
+					MediaType:      ssMT,
+					Region:         chosenRegion,
+					StatusCode:     http.StatusNotFound,
+					FetchedAt:      now.Unix(),
+					ExpiresAt:      &exp,
+				}
+				_ = s.cas.PutNegativeMediaAsset(workCtx, neg)
+				return &neg, nil
+			}
+			return committed, err
+		})
+		if ferr != nil {
+			if _, isQuota := upstream.IsQuotaCircuitOpen(ferr); isQuota {
+				return res, ferr
+			}
+			continue
+		}
+		if asset, ok := val.(*storage.MediaAsset); ok && asset != nil && asset.StatusCode == http.StatusOK && asset.Blob != nil {
+			res.MediaFetched++
+		}
+	}
+
+	return res, nil
+}
+
 func (s *Service) lookupQueryToSSValues(q storage.LookupQuery) url.Values {
 	vals := url.Values{}
 	if q.ScreenScraperID > 0 {

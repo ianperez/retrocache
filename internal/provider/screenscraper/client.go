@@ -2,6 +2,7 @@ package screenscraper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -70,6 +71,7 @@ func (c *Client) BuildAuthParams(incoming url.Values) (url.Values, []string) {
 		}
 	}
 	collectSecret(incoming.Get("devpassword"))
+	collectSecret(incoming.Get("devdebugpassword"))
 	collectSecret(incoming.Get("sspassword"))
 	collectSecret(c.cfg.ScreenScraper.DevPassword)
 	collectSecret(c.cfg.ScreenScraper.SSPassword)
@@ -121,12 +123,13 @@ func (c *Client) OpenMediaStream(ctx context.Context, targetURL string) (*http.R
 	for attempt := range 3 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
-			return nil, err
+			return nil, redactError(err)
 		}
 		req.Header.Set("User-Agent", "RetroCache/0.1")
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
+			err = redactError(err)
 			lastErr = err
 			if ctx.Err() != nil {
 				return nil, err
@@ -149,7 +152,7 @@ func (c *Client) OpenMediaStream(ctx context.Context, targetURL string) (*http.R
 		c.quota.RecordUpstreamStatus(ctx, resp.StatusCode)
 		return resp, nil
 	}
-	return nil, lastErr
+	return nil, redactError(lastErr)
 }
 
 func (c *Client) doWithRetry(ctx context.Context, targetURL string) (*UpstreamResponse, error) {
@@ -157,12 +160,13 @@ func (c *Client) doWithRetry(ctx context.Context, targetURL string) (*UpstreamRe
 	for attempt := range 3 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
-			return nil, err
+			return nil, redactError(err)
 		}
 		req.Header.Set("User-Agent", "RetroCache/0.1")
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
+			err = redactError(err)
 			lastErr = err
 			if ctx.Err() != nil {
 				return nil, err
@@ -174,7 +178,7 @@ func (c *Client) doWithRetry(ctx context.Context, targetURL string) (*UpstreamRe
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		_ = resp.Body.Close()
 		if readErr != nil {
-			lastErr = readErr
+			lastErr = redactError(readErr)
 			continue
 		}
 
@@ -196,5 +200,32 @@ func (c *Client) doWithRetry(ctx context.Context, targetURL string) (*UpstreamRe
 			Body:        body,
 		}, nil
 	}
-	return nil, lastErr
+	return nil, redactError(lastErr)
+}
+
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+func redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		return &url.Error{
+			Op:  uerr.Op,
+			URL: logging.RedactURL(uerr.URL),
+			Err: redactError(uerr.Err),
+		}
+	}
+	redacted := logging.RedactString(err.Error())
+	if redacted != err.Error() {
+		return &redactedError{msg: redacted, err: err}
+	}
+	return err
 }

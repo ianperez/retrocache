@@ -24,7 +24,7 @@ var (
 	// Strict hostname:port validation (prevents header injection into JSON/XML URLs).
 	validHostRe = regexp.MustCompile(`^[a-zA-Z0-9.\-:\[\]]+$`)
 
-	authQueryKeys = []string{"devid", "devpassword", "ssid", "sspassword"}
+	authQueryKeys = []string{"devid", "devpassword", "devdebugpassword", "ssid", "sspassword"}
 )
 
 // ScrubCredentials removes devid/devpassword/ssid/sspassword from all ScreenScraper URLs

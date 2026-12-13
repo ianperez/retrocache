@@ -230,7 +230,7 @@ func writeAPIError(w http.ResponseWriter, status int, code, message string, retr
 	writeJSON(w, status, apiErrorEnvelope{
 		Error: APIErrorBody{
 			Code:              code,
-			Message:           message,
+			Message:           logging.RedactString(message),
 			RetryAfterSeconds: retryAfterSec,
 		},
 	})

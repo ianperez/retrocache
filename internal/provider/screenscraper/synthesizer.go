@@ -127,9 +127,9 @@ func SynthesizeJeuInfos(
 		jeu.Roms = append(jeu.Roms, RomEntry{
 			RomFilename: FlexString(r.RomFilename),
 			RomSize:     FlexInt(r.RomSize),
-			CRC:         FlexString(r.CRC32),
-			MD5:         FlexString(r.MD5),
-			SHA1:        FlexString(r.SHA1),
+			RomCRC:      FlexString(r.CRC32),
+			RomMD5:      FlexString(r.MD5),
+			RomSHA1:     FlexString(r.SHA1),
 		})
 	}
 

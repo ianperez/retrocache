@@ -193,13 +193,41 @@ type MediaEntry struct {
 }
 
 // RomEntry models a known ROM variant belonging to a game.
+// Real ScreenScraper JSON/XML uses romcrc/rommd5/romsha1, while some mocks/older clients use crc/md5/sha1.
 type RomEntry struct {
 	ID          FlexInt    `json:"id,omitempty" xml:"id,attr,omitempty"`
 	RomFilename FlexString `json:"romfilename,omitempty" xml:"romfilename,attr,omitempty"`
 	RomSize     FlexInt    `json:"romsize,omitempty" xml:"romsize,attr,omitempty"`
+	RomCRC      FlexString `json:"romcrc,omitempty" xml:"romcrc,attr,omitempty"`
+	RomMD5      FlexString `json:"rommd5,omitempty" xml:"rommd5,attr,omitempty"`
+	RomSHA1     FlexString `json:"romsha1,omitempty" xml:"romsha1,attr,omitempty"`
 	CRC         FlexString `json:"crc,omitempty" xml:"crc,attr,omitempty"`
 	MD5         FlexString `json:"md5,omitempty" xml:"md5,attr,omitempty"`
 	SHA1        FlexString `json:"sha1,omitempty" xml:"sha1,attr,omitempty"`
+}
+
+// EffectiveCRC returns romcrc when present, falling back to crc.
+func (r RomEntry) EffectiveCRC() string {
+	if s := strings.TrimSpace(string(r.RomCRC)); s != "" {
+		return s
+	}
+	return strings.TrimSpace(string(r.CRC))
+}
+
+// EffectiveMD5 returns rommd5 when present, falling back to md5.
+func (r RomEntry) EffectiveMD5() string {
+	if s := strings.TrimSpace(string(r.RomMD5)); s != "" {
+		return s
+	}
+	return strings.TrimSpace(string(r.MD5))
+}
+
+// EffectiveSHA1 returns romsha1 when present, falling back to sha1.
+func (r RomEntry) EffectiveSHA1() string {
+	if s := strings.TrimSpace(string(r.RomSHA1)); s != "" {
+		return s
+	}
+	return strings.TrimSpace(string(r.SHA1))
 }
 
 // ParseEnvelope parses a ScreenScraper JSON or XML response and validates that it is
@@ -358,9 +386,9 @@ func ExtractUpsertInput(
 
 	for _, r := range jeu.Roms {
 		in.RomHashes = append(in.RomHashes, storage.RomHash{
-			CRC32:       string(r.CRC),
-			MD5:         string(r.MD5),
-			SHA1:        string(r.SHA1),
+			CRC32:       r.EffectiveCRC(),
+			MD5:         r.EffectiveMD5(),
+			SHA1:        r.EffectiveSHA1(),
 			RomSize:     int64(r.RomSize),
 			RomFilename: string(r.RomFilename),
 			Source:      "screenscraper",

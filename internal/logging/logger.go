@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-var sensitiveQueryParamRe = regexp.MustCompile(`(?i)([?&](?:devid|devpassword|ssid|sspassword|api_key|apikey|token|password)=)([^&\s"']+)`)
+var sensitiveQueryParamRe = regexp.MustCompile(`(?i)([?&](?:devid|devpassword|devdebugpassword|ssid|sspassword|api_key|apikey|token|password)=)([^&\s"']+)`)
 
 // New creates a structured slog.Logger configured for text (dev) or JSON (prod) output
 // with automatic redaction of sensitive attribute keys and query parameters.
@@ -56,7 +56,7 @@ func parseLevel(level string) slog.Level {
 
 func isSensitiveKey(key string) bool {
 	switch key {
-	case "devid", "devpassword", "ssid", "sspassword", "password", "secret", "api_key", "apikey", "authorization", "token":
+	case "devid", "devpassword", "devdebugpassword", "ssid", "sspassword", "password", "secret", "api_key", "apikey", "authorization", "token":
 		return true
 	}
 	return strings.Contains(key, "password") || strings.Contains(key, "secret")
@@ -77,7 +77,7 @@ func RedactURL(raw string) string {
 		return RedactString(raw)
 	}
 	q := u.Query()
-	for _, k := range []string{"devid", "devpassword", "ssid", "sspassword", "api_key", "token"} {
+	for _, k := range []string{"devid", "devpassword", "devdebugpassword", "ssid", "sspassword", "api_key", "token"} {
 		if q.Has(k) {
 			q.Set(k, "REDACTED")
 		}

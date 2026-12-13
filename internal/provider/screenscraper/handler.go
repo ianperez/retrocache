@@ -162,8 +162,9 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 	now := s.nowFunc()
 
 	forceRefresh := isRefreshRequested(r)
+	isDebugCall := strings.TrimSpace(q.Get("devdebugpassword")) != ""
 	refreshCooldownHit := false
-	if forceRefresh && !s.allowRefresh(cacheKey, now) {
+	if forceRefresh && !isDebugCall && !s.allowRefresh(cacheKey, now) {
 		forceRefresh = false
 		refreshCooldownHit = true
 	}
@@ -266,7 +267,7 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, qErr.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("upstream error: %s", logging.RedactString(err.Error())), http.StatusBadGateway)
 		return
 	}
 
@@ -288,7 +289,7 @@ func (s *Service) fetchAndCacheJeuInfos(
 	format string,
 	prio upstream.Priority,
 ) (*storage.RawResponse, error) {
-	val, err := s.scheduler.Do(reqCtx, "jeuInfos:"+cacheKey, prio, 30*time.Second, func(ctx context.Context) (any, error) {
+	val, err := s.scheduler.Do(reqCtx, "jeuInfos:"+cacheKey, prio, 60*time.Second, func(ctx context.Context) (any, error) {
 		params, secrets := s.client.BuildAuthParams(incoming)
 		params.Set("output", format)
 
@@ -445,7 +446,7 @@ func (s *Service) handleSSUserInfos(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	val, err := s.scheduler.Do(r.Context(), "ssuserInfos:"+cacheKey, upstream.PriorityHigh, 20*time.Second, func(ctx context.Context) (any, error) {
+	val, err := s.scheduler.Do(r.Context(), "ssuserInfos:"+cacheKey, upstream.PriorityHigh, 30*time.Second, func(ctx context.Context) (any, error) {
 		params, secrets := s.client.BuildAuthParams(q)
 		params.Set("output", format)
 
@@ -494,7 +495,7 @@ func (s *Service) handleSSUserInfos(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, qErr.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("upstream error: %s", logging.RedactString(err.Error())), http.StatusBadGateway)
 		return
 	}
 
@@ -540,7 +541,7 @@ func (s *Service) handleSimpleCachedEndpoint(
 		}
 	}
 
-	val, err := s.scheduler.Do(r.Context(), endpointName+":"+cacheKey, upstream.PriorityHigh, 30*time.Second, func(ctx context.Context) (any, error) {
+	val, err := s.scheduler.Do(r.Context(), endpointName+":"+cacheKey, upstream.PriorityHigh, 60*time.Second, func(ctx context.Context) (any, error) {
 		params, secrets := s.client.BuildAuthParams(q)
 		params.Set("output", format)
 
@@ -588,7 +589,7 @@ func (s *Service) handleSimpleCachedEndpoint(
 			http.Error(w, qErr.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("upstream error: %s", logging.RedactString(err.Error())), http.StatusBadGateway)
 		return
 	}
 
@@ -719,7 +720,7 @@ func (s *Service) serveCachedMedia(w http.ResponseWriter, r *http.Request, req m
 	}
 
 	// 2. Singleflight download & commit into CAS (decoupled server ctx; DoChan respects r.Context().Done()).
-	timeout := 30 * time.Second
+	timeout := 60 * time.Second
 	if req.Category == "video" {
 		timeout = 2 * time.Minute
 	} else if req.Category == "manual" {
@@ -811,7 +812,7 @@ func (s *Service) serveCachedMedia(w http.ResponseWriter, r *http.Request, req m
 			http.Error(w, "upstream returned invalid media payload", http.StatusBadGateway)
 			return
 		}
-		http.Error(w, fmt.Sprintf("upstream media error: %v", err), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("upstream media error: %s", logging.RedactString(err.Error())), http.StatusBadGateway)
 		return
 	}
 
@@ -903,7 +904,7 @@ func (s *Service) streamMediaPassthrough(w http.ResponseWriter, r *http.Request,
 	}
 	resp, err := s.client.OpenMediaStream(r.Context(), targetURL)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("upstream passthrough error: %v", err), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("upstream passthrough error: %s", logging.RedactString(err.Error())), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -1388,8 +1389,10 @@ func normalizeOutputFormat(raw string) (string, bool) {
 
 func buildNormalizedCacheKey(provider, endpoint string, q url.Values, format string) string {
 	skip := map[string]bool{
-		"devid": true, "devpassword": true, "softname": true,
+		"devid": true, "devpassword": true, "devdebugpassword": true, "softname": true,
 		"ssid": true, "sspassword": true, "output": true, "refresh": true,
+		"forceupdate": true, "forcelevel": true, "forceip": true,
+		"forcerequestok": true, "forcerequestko": true, "forcerequestmin": true,
 	}
 	keys := make([]string, 0, len(q))
 	for k := range q {
@@ -1433,6 +1436,9 @@ func sha256Hex(s string) string {
 }
 
 func isRefreshRequested(r *http.Request) bool {
+	if strings.TrimSpace(r.URL.Query().Get("devdebugpassword")) != "" {
+		return true
+	}
 	if strings.EqualFold(r.URL.Query().Get("refresh"), "true") || r.URL.Query().Get("refresh") == "1" {
 		return true
 	}

@@ -1,9 +1,16 @@
 package screenscraper_test
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ianperez/retrocache/internal/config"
 	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
 )
@@ -17,14 +24,14 @@ func TestScrubCredentialsPHPAndXMLAndSecretGuard(t *testing.T) {
 				"id": "1234",
 				"medias": [{
 					"type": "box-2D",
-					"url": "https:\/\/neoclone.screenscraper.fr\/api2\/mediaJeu.php?devid=mydev&devpassword=S3cr3t%21Pass&ssid=myuser&sspassword=UserPass99&systemeid=4&jeuid=1234&media=box-2D(us)"
+					"url": "https:\/\/neoclone.screenscraper.fr\/api2\/mediaJeu.php?devid=mydev&devpassword=S3cr3t%21Pass&devdebugpassword=DbgPass77&ssid=myuser&sspassword=UserPass99&systemeid=4&jeuid=1234&media=box-2D(us)"
 				}]
 			}
 		}
 	}`)
 
 	scrubbedJSON := screenscraper.ScrubCredentials(rawJSON, "json")
-	if err := screenscraper.AssertNoSecretLeak(scrubbedJSON, "S3cr3t!Pass", "UserPass99"); err != nil {
+	if err := screenscraper.AssertNoSecretLeak(scrubbedJSON, "S3cr3t!Pass", "UserPass99", "DbgPass77"); err != nil {
 		t.Fatalf("JSON secret leak detected after scrubbing: %v\nbody=%s", err, string(scrubbedJSON))
 	}
 	if !strings.Contains(string(scrubbedJSON), `jeuid=1234`) {
@@ -92,6 +99,17 @@ func TestFlexTypesAndCrossFormatConversion(t *testing.T) {
 	if !strings.Contains(ct, "xml") || !strings.Contains(string(xmlBytes), "mediaJeu.php") || !strings.Contains(string(xmlBytes), "Chrono Trigger") {
 		t.Fatalf("converted XML missing expected data: %s", string(xmlBytes))
 	}
+
+	// Verify real ScreenScraper romcrc/rommd5/romsha1 JSON keys are extracted!
+	realRomJSON := []byte(`{"header":{"success":"true"},"response":{"jeu":{"id":"2144","systeme":{"id":"4","text":"SNES"},"noms":[{"region":"us","text":"Super Mario World"}],"roms":[{"id":"140839","romsize":"524288","romfilename":"Super Mario World (USA).sfc","romcrc":"B19ED489","rommd5":"CDD3C8C37322978CA8669B34BC89C804","romsha1":"6B47BB75D16514B6A476AA0C73A683A2A4C18765"}]}}}`)
+	env2, err := screenscraper.ParseEnvelope(realRomJSON, "json")
+	if err != nil {
+		t.Fatalf("parse real rom json: %v", err)
+	}
+	up := screenscraper.ExtractUpsertInput(env2.Response.Jeu, nil, []string{"us"}, []string{"en"}, 1700000000, nil)
+	if len(up.RomHashes) != 1 || up.RomHashes[0].CRC32 != "B19ED489" || up.RomHashes[0].MD5 != "CDD3C8C37322978CA8669B34BC89C804" || up.RomHashes[0].SHA1 != "6B47BB75D16514B6A476AA0C73A683A2A4C18765" {
+		t.Fatalf("expected romcrc/rommd5/romsha1 extraction, got %+v", up.RomHashes)
+	}
 }
 
 func TestSynthesizerNumericIDAndCompletenessGate(t *testing.T) {
@@ -133,5 +151,64 @@ func TestSynthesizerNumericIDAndCompletenessGate(t *testing.T) {
 	localID, isSynth := screenscraper.DecodeSyntheticGameID(int64(env.Response.Jeu.ID))
 	if !isSynth || localID != 42 {
 		t.Fatalf("DecodeSyntheticGameID failed: localID=%d isSynth=%v", localID, isSynth)
+	}
+}
+
+func TestClientRedactsSecretsOnUpstreamError(t *testing.T) {
+	slowUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer slowUpstream.Close()
+
+	cfg := config.Default()
+	cfg.ScreenScraper.BaseURL = slowUpstream.URL
+	cfg.ScreenScraper.DevID = "mydev"
+	cfg.ScreenScraper.DevPassword = "DevSecretValue123"
+	cfg.ScreenScraper.SSID = "myuser"
+	cfg.ScreenScraper.SSPassword = "UserSecretValue456"
+
+	client := screenscraper.NewClient(cfg, slowUpstream.Client(), nil, nil, nil)
+
+	params, _ := client.BuildAuthParams(url.Values{
+		"systemeid":        {"4"},
+		"crc":              {"B19ED489"},
+		"devdebugpassword": {"DebugSecretValue789"},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	_, err := client.FetchAPI(ctx, "jeuInfos.php", params)
+	if err == nil {
+		t.Fatal("expected timeout error from slow upstream")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected error to wrap context.DeadlineExceeded, got: %v", err)
+	}
+	errStr := err.Error()
+	for _, secret := range []string{"DevSecretValue123", "UserSecretValue456", "DebugSecretValue789"} {
+		if strings.Contains(errStr, secret) {
+			t.Fatalf("upstream FetchAPI error leaked secret %q: %s", secret, errStr)
+		}
+	}
+	if !strings.Contains(errStr, "REDACTED") {
+		t.Fatalf("expected REDACTED marker in sanitized URL error, got: %s", errStr)
+	}
+
+	// Verify OpenMediaStream also redacts secrets on connection error.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel2()
+	mediaURL := slowUpstream.URL + "/mediaJeu.php?" + params.Encode()
+	_, mediaErr := client.OpenMediaStream(ctx2, mediaURL)
+	if mediaErr == nil {
+		t.Fatal("expected timeout error from OpenMediaStream")
+	}
+	for _, secret := range []string{"DevSecretValue123", "UserSecretValue456", "DebugSecretValue789"} {
+		if strings.Contains(mediaErr.Error(), secret) {
+			t.Fatalf("upstream OpenMediaStream error leaked secret %q: %s", secret, mediaErr.Error())
+		}
 	}
 }

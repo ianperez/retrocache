@@ -112,8 +112,9 @@ freshness:
   stale_while_revalidate: true
 
 mitm:
-  # Optional transparent MITM proxy (Phase 4) - disabled by default.
+  # Optional transparent HTTPS MITM proxy for unmodified scrapers (disabled by default).
   enabled: false
+  # Set to "off" / "disabled" / "none" (or "") to disable either listener independently.
   connect_listen_addr: ":8888"
   dns_tls_listen_addr: ":8443"
   ca_dir: "./data/ca"
@@ -122,6 +123,9 @@ mitm:
     - "www.screenscraper.fr"
     - "neoclone.screenscraper.fr"
     - "media.screenscraper.fr"
+    - "medias.screenscraper.fr"
     - "screenscraper.fr"
+  # Closed by default (returns 403 for non-intercepted hosts). Set true only if clients route all HTTPS through :8888.
   allow_passthrough: false
+  # Strongly recommended when using Mode 2 (Pi-hole/router DNS override) to bypass local DNS and avoid loops.
   upstream_dns: ""

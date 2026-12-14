@@ -25,10 +25,11 @@ COPY --from=builder --chown=65532:65532 /out/media /media
 
 ENV RETROCACHE_LISTEN_ADDR=":8080" \
     RETROCACHE_DB_PATH="/data/retrocache.db" \
-    RETROCACHE_MEDIA_DIR="/media"
+    RETROCACHE_MEDIA_DIR="/media" \
+    RETROCACHE_MITM_CA_DIR="/data/ca"
 
 VOLUME ["/data", "/media"]
-EXPOSE 8080
+EXPOSE 8080 8888 8443
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/retrocache", "healthcheck"]

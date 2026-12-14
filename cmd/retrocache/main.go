@@ -22,6 +22,7 @@ import (
 	"github.com/ianperez/retrocache/internal/api"
 	"github.com/ianperez/retrocache/internal/config"
 	"github.com/ianperez/retrocache/internal/logging"
+	"github.com/ianperez/retrocache/internal/mitm"
 	"github.com/ianperez/retrocache/internal/prewarm"
 	"github.com/ianperez/retrocache/internal/provider"
 	"github.com/ianperez/retrocache/internal/provider/hasheous"
@@ -262,7 +263,40 @@ func main() {
 	prewarmCmd.Flags().IntVar(&pwLimit, "limit", 0, "Maximum number of games to process (0 = default)")
 	prewarmCmd.Flags().Int64Var(&pwMaxHash, "max-hash-bytes", prewarm.DefaultMaxHashBytes, "Skip full hashing for ROMs larger than N bytes")
 
-	rootCmd.AddCommand(serveCmd, statsCmd, importCmd, snapshotCmd, prewarmCmd, healthcheckCmd, versionCmd)
+	// --- ca command group (MITM Root CA management, config-only without opening SQLite) ---
+	caCmd := &cobra.Command{
+		Use:   "ca",
+		Short: "Manage the local MITM Root CA certificate (init, export, info)",
+	}
+
+	caInitCmd := &cobra.Command{
+		Use:   "init",
+		Short: "Initialize (or load existing) MITM Root CA in mitm.ca_dir",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return runCAInit(configPath)
+		},
+	}
+
+	var caExportOut string
+	caExportCmd := &cobra.Command{
+		Use:   "export",
+		Short: "Export the public MITM Root CA certificate PEM (read-only)",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return runCAExport(configPath, caExportOut)
+		},
+	}
+	caExportCmd.Flags().StringVarP(&caExportOut, "output", "o", "", "Output PEM file path (default: stdout)")
+
+	caInfoCmd := &cobra.Command{
+		Use:   "info",
+		Short: "Display MITM Root CA subject, fingerprint, validity, and paths (read-only)",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return runCAInfo(configPath)
+		},
+	}
+	caCmd.AddCommand(caInitCmd, caExportCmd, caInfoCmd)
+
+	rootCmd.AddCommand(serveCmd, statsCmd, importCmd, snapshotCmd, prewarmCmd, caCmd, healthcheckCmd, versionCmd)
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
 	}
@@ -312,6 +346,7 @@ func buildProviders(
 	ssHTTP := upstream.NewHTTPClient(upstream.TransportOptions{
 		UpstreamDNS:    upstreamDNS,
 		AllowedDomains: upstream.AppendURLHost([]string{"screenscraper.fr"}, cfg.ScreenScraper.BaseURL),
+		AddHopHeader:   cfg.MITM.Enabled,
 	})
 	ssClient := screenscraper.NewClient(cfg, ssHTTP, ssScheduler, quota, logger)
 	ssService := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, ssScheduler, quota, logger)
@@ -422,6 +457,28 @@ func runServe(configPath string) error {
 	apiServer := api.NewServer(cfg, store, cas, flusher, systems, ssService, quota, logger)
 	apiServer.SetAggregator(agg)
 	apiServer.SetTrickleManager(trickleMgr)
+
+	// Start optional MITM listeners synchronously before spawning background goroutines and main HTTP server.
+	var mitmMgr *mitm.Manager
+	var mitmErrCh <-chan error
+	if cfg.MITM.Enabled {
+		mitmMgr, err = mitm.NewManager(cfg, ssService, logger)
+		if err != nil {
+			cancelRoot()
+			waitProviders()
+			_ = store.Close()
+			return fmt.Errorf("init MITM manager: %w", err)
+		}
+		if err := mitmMgr.Start(); err != nil {
+			cancelRoot()
+			waitProviders()
+			_ = store.Close()
+			return fmt.Errorf("start MITM manager: %w", err)
+		}
+		apiServer.SetMITMProvider(mitmMgr)
+		mitmErrCh = mitmMgr.Err()
+	}
+
 	httpSrv := apiServer.NewHTTPServer()
 
 	// Start background maintenance goroutines (hit flusher + periodic expired cleanup & LRU sweep).
@@ -478,14 +535,32 @@ func runServe(configPath string) error {
 		logger.Info("shutdown signal received", "signal", sig.String())
 	case err := <-errCh:
 		serveErr = err
+	case err := <-mitmErrCh:
+		logger.Error("MITM listener exited unexpectedly", "error", err)
+		serveErr = err
 	}
 
 	// Deterministic graceful shutdown order:
-	// 1. Drain HTTP server
+	// 1. Drain HTTP server and optional MITM listeners concurrently sharing the 15s budget
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 15*time.Second)
-	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-		logger.Warn("http server shutdown error", "error", err)
+	var srvWG sync.WaitGroup
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("http server shutdown error", "error", err)
+		}
+	}()
+	if mitmMgr != nil {
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			if err := mitmMgr.Shutdown(shutdownCtx); err != nil {
+				logger.Warn("mitm server shutdown error", "error", err)
+			}
+		}()
 	}
+	srvWG.Wait()
 	cancelShutdown()
 
 	// 2. Cancel background context (triggers final hit flush + stops SWR/sweeper/trickle)
@@ -502,6 +577,66 @@ func runServe(configPath string) error {
 	}
 	logger.Info("retrocache stopped cleanly")
 	return serveErr
+}
+
+func runCAInit(configPath string) error {
+	cfg, err := config.Load(resolveConfigPath(configPath))
+	if err != nil {
+		return err
+	}
+	logger := logging.New(cfg.Server.LogFormat, cfg.Server.LogLevel, os.Stderr)
+	ca, err := mitm.LoadOrCreateCA(cfg.MITM.CADir, cfg.MITM.InterceptDomains, logger)
+	if err != nil {
+		return err
+	}
+	return printJSON(map[string]any{
+		"subject":            ca.Subject(),
+		"fingerprint_sha256": ca.FingerprintSHA256(),
+		"not_before":         ca.NotBefore().Format(time.RFC3339),
+		"not_after":          ca.NotAfter().Format(time.RFC3339),
+		"cert_path":          ca.CertPath(),
+		"key_path":           ca.KeyPath(),
+	})
+}
+
+func runCAExport(configPath, outputPath string) error {
+	cfg, err := config.Load(resolveConfigPath(configPath))
+	if err != nil {
+		return err
+	}
+	logger := logging.New(cfg.Server.LogFormat, cfg.Server.LogLevel, os.Stderr)
+	ca, err := mitm.LoadCA(cfg.MITM.CADir, cfg.MITM.InterceptDomains, logger)
+	if err != nil {
+		return err
+	}
+	pemBytes := ca.CertPEM()
+	if strings.TrimSpace(outputPath) == "" {
+		_, err = os.Stdout.Write(pemBytes)
+		return err
+	}
+	return os.WriteFile(outputPath, pemBytes, 0o644)
+}
+
+func runCAInfo(configPath string) error {
+	cfg, err := config.Load(resolveConfigPath(configPath))
+	if err != nil {
+		return err
+	}
+	logger := logging.New(cfg.Server.LogFormat, cfg.Server.LogLevel, os.Stderr)
+	ca, err := mitm.LoadCA(cfg.MITM.CADir, cfg.MITM.InterceptDomains, logger)
+	if err != nil {
+		return err
+	}
+	return printJSON(map[string]any{
+		"mitm_enabled":       cfg.MITM.Enabled,
+		"subject":            ca.Subject(),
+		"fingerprint_sha256": ca.FingerprintSHA256(),
+		"not_before":         ca.NotBefore().Format(time.RFC3339),
+		"not_after":          ca.NotAfter().Format(time.RFC3339),
+		"cert_path":          ca.CertPath(),
+		"key_path":           ca.KeyPath(),
+		"intercept_domains":  ca.InterceptDomains(),
+	})
 }
 
 func runHealthcheck(configPath string) error {

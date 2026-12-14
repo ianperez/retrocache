@@ -67,6 +67,22 @@ func SynthesizeJeuInfos(
 	mitmMode bool,
 	advertiseThreads int,
 ) ([]byte, string, error) {
+	return SynthesizeJeuInfosForMITM(g, roms, media, ssSystemID, format, publicBaseURL, mitmMode, "", advertiseThreads)
+}
+
+// SynthesizeJeuInfosForMITM constructs a ScreenScraper v2 jeuInfos payload, directing synthesized
+// media URLs to https://<mitmHost> in MITM mode so clients hit an intercepted domain.
+func SynthesizeJeuInfosForMITM(
+	g *storage.Game,
+	roms []storage.RomHash,
+	media []storage.MediaAsset,
+	ssSystemID int,
+	format string,
+	publicBaseURL string,
+	mitmMode bool,
+	mitmHost string,
+	advertiseThreads int,
+) ([]byte, string, error) {
 	if g == nil {
 		return nil, "", fmt.Errorf("cannot synthesize nil game")
 	}
@@ -134,7 +150,11 @@ func SynthesizeJeuInfos(
 	}
 
 	baseHost := "https://www.screenscraper.fr"
-	if !mitmMode && strings.TrimSpace(publicBaseURL) != "" {
+	if mitmMode {
+		if h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(mitmHost)), "."); h != "" {
+			baseHost = "https://" + h
+		}
+	} else if strings.TrimSpace(publicBaseURL) != "" {
 		baseHost = strings.TrimRight(publicBaseURL, "/")
 	}
 

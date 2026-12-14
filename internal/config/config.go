@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -257,6 +259,7 @@ func Default() *Config {
 				"www.screenscraper.fr",
 				"neoclone.screenscraper.fr",
 				"media.screenscraper.fr",
+				"medias.screenscraper.fr",
 				"screenscraper.fr",
 			},
 			AllowPassthrough: false,
@@ -383,7 +386,22 @@ func applyEnvOverrides(cfg *Config) {
 	setBool("RETROCACHE_STALE_WHILE_REVALIDATE", &cfg.Freshness.StaleWhileRevalidate)
 
 	setBool("RETROCACHE_MITM_ENABLED", &cfg.MITM.Enabled)
+	setStr("RETROCACHE_MITM_CONNECT_LISTEN_ADDR", &cfg.MITM.ConnectListen)
+	setStr("RETROCACHE_MITM_DNS_TLS_LISTEN_ADDR", &cfg.MITM.DNSTLSListen)
+	setNonEmptyStr("RETROCACHE_MITM_CA_DIR", &cfg.MITM.CADir)
+	setBool("RETROCACHE_MITM_ALLOW_PASSTHROUGH", &cfg.MITM.AllowPassthrough)
 	setStr("RETROCACHE_MITM_UPSTREAM_DNS", &cfg.MITM.UpstreamDNS)
+	setCSV("RETROCACHE_MITM_INTERCEPT_DOMAINS", &cfg.MITM.InterceptDomains)
+}
+
+func normalizeListenerAddr(addr string) string {
+	s := strings.TrimSpace(addr)
+	switch strings.ToLower(s) {
+	case "", "off", "disabled", "none":
+		return ""
+	default:
+		return s
+	}
 }
 
 func normalize(cfg *Config) {
@@ -430,6 +448,28 @@ func normalize(cfg *Config) {
 	// Clamp IGDB max_threads <= 2 so Scheduler burst (= maxThreads*2) never exceeds IGDB's 4 req/s cap.
 	if cfg.IGDB.MaxThreads > 2 {
 		cfg.IGDB.MaxThreads = 2
+	}
+
+	// Normalize MITM listener addresses and intercept_domains.
+	cfg.MITM.ConnectListen = normalizeListenerAddr(cfg.MITM.ConnectListen)
+	cfg.MITM.DNSTLSListen = normalizeListenerAddr(cfg.MITM.DNSTLSListen)
+	cfg.MITM.CADir = strings.TrimSpace(cfg.MITM.CADir)
+	cfg.MITM.UpstreamDNS = strings.TrimSpace(cfg.MITM.UpstreamDNS)
+	if len(cfg.MITM.InterceptDomains) > 0 {
+		cleaned := make([]string, 0, len(cfg.MITM.InterceptDomains))
+		seen := make(map[string]struct{}, len(cfg.MITM.InterceptDomains))
+		for _, d := range cfg.MITM.InterceptDomains {
+			d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+			if d == "" {
+				continue
+			}
+			if _, ok := seen[d]; ok {
+				continue
+			}
+			seen[d] = struct{}{}
+			cleaned = append(cleaned, d)
+		}
+		cfg.MITM.InterceptDomains = cleaned
 	}
 
 	if cfg.Storage.MediaPolicies == nil {
@@ -485,7 +525,152 @@ func (c *Config) Validate() error {
 	if c.SteamGridDB.MaxThreads < 1 || c.SteamGridDB.MaxRPM < 1 {
 		return fmt.Errorf("steamgriddb.max_threads and steamgriddb.max_rpm must be >= 1")
 	}
+	if c.MITM.UpstreamDNS != "" {
+		if err := validateUpstreamDNS(c.MITM.UpstreamDNS); err != nil {
+			return fmt.Errorf("invalid mitm.upstream_dns %q: %w", c.MITM.UpstreamDNS, err)
+		}
+	}
+	if c.MITM.Enabled {
+		if c.MITM.CADir == "" {
+			return fmt.Errorf("mitm.ca_dir must not be empty when mitm.enabled is true")
+		}
+		if c.MITM.ConnectListen == "" && c.MITM.DNSTLSListen == "" {
+			return fmt.Errorf("at least one of mitm.connect_listen_addr or mitm.dns_tls_listen_addr must be set when mitm.enabled is true")
+		}
+		if len(c.MITM.InterceptDomains) == 0 {
+			return fmt.Errorf("mitm.intercept_domains must contain at least one domain when mitm.enabled is true")
+		}
+		for _, d := range c.MITM.InterceptDomains {
+			if !isValidInterceptDomain(d) {
+				return fmt.Errorf("invalid mitm.intercept_domains entry %q (must be a concrete DNS hostname without wildcards, IP literals, schemes, or ports)", d)
+			}
+		}
+		listeners := []struct {
+			name string
+			addr string
+		}{
+			{"server.listen_addr", c.Server.ListenAddr},
+			{"mitm.connect_listen_addr", c.MITM.ConnectListen},
+			{"mitm.dns_tls_listen_addr", c.MITM.DNSTLSListen},
+		}
+		type parsedListener struct {
+			name     string
+			host     string
+			port     int
+			wildcard bool
+		}
+		var active []parsedListener
+		for _, l := range listeners {
+			if l.addr == "" {
+				continue
+			}
+			h, p, err := parseListenAddr(l.addr)
+			if err != nil {
+				return fmt.Errorf("invalid %s %q: %w", l.name, l.addr, err)
+			}
+			wc := h == "" || h == "0.0.0.0" || h == "::" || h == "*"
+			pl := parsedListener{name: l.name, host: h, port: p, wildcard: wc}
+			for _, prev := range active {
+				if pl.port == 0 || prev.port == 0 || pl.port != prev.port {
+					continue
+				}
+				if pl.wildcard || prev.wildcard || strings.EqualFold(pl.host, prev.host) {
+					return fmt.Errorf("%s (%q) collides with %s on port %d", pl.name, l.addr, prev.name, pl.port)
+				}
+			}
+			active = append(active, pl)
+		}
+	}
 	return nil
+}
+
+func parseListenAddr(addr string) (string, int, error) {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return "", 0, err
+	}
+	if portStr == "" {
+		return "", 0, fmt.Errorf("port must not be empty")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return "", 0, fmt.Errorf("port %q must be between 0 and 65535", portStr)
+	}
+	return strings.TrimSpace(host), port, nil
+}
+
+func validateUpstreamDNS(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	var host, portStr string
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		// Bracketed IPv6 literal without port, e.g. "[2606:4700:4700::1111]"
+		host = strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")
+		portStr = "53"
+	} else if h, p, err := net.SplitHostPort(s); err == nil {
+		host = h
+		portStr = p
+		if portStr == "" {
+			return fmt.Errorf("port must not be empty")
+		}
+	} else {
+		// Bare IPv4, IPv6, or hostname without port.
+		if strings.HasPrefix(s, "[") || strings.HasSuffix(s, "]") {
+			return fmt.Errorf("malformed IPv6 bracket syntax")
+		}
+		if strings.Count(s, ":") == 1 {
+			return fmt.Errorf("invalid host:port %q", s)
+		}
+		host = s
+		portStr = "53"
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("port %q must be between 1 and 65535", portStr)
+	}
+	if host == "" {
+		return fmt.Errorf("host must not be empty")
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	if !isValidInterceptDomain(strings.TrimSuffix(strings.ToLower(host), ".")) {
+		return fmt.Errorf("invalid DNS host %q", host)
+	}
+	return nil
+}
+
+func isValidInterceptDomain(d string) bool {
+	if d == "" || len(d) > 253 {
+		return false
+	}
+	if strings.ContainsAny(d, "*:/\\ \t\r\n?#@") {
+		return false
+	}
+	if _, err := netip.ParseAddr(d); err == nil {
+		return false
+	}
+	labels := strings.Split(d, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return false
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := range len(lbl) {
+			ch := lbl[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // HasServerScreenScraperCreds reports whether server-side developer credentials are configured.

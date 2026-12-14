@@ -3,7 +3,7 @@
 A lightweight, self-hosted retro game metadata caching proxy and multi-source aggregator written in Go.
 
 - **License**: `AGPL-3.0-or-later` (see [LICENSE](./LICENSE))
-- **Status**: ScreenScraper API v2 reverse proxy, multi-provider `/v1/*` aggregator (**ScreenScraper**, **Hasheous**, **IGDB v4**, **SteamGridDB v2**), extensionless SHA-256 CAS media store with LRU eviction, SQLite WAL + FTS5 canonical index, open-dataset/ES-DE/Skyscraper pre-warmers, safe-by-default `.tar.zst` snapshots, and hardened distroless Docker packaging.
+- **Status**: ScreenScraper API v2 reverse proxy, optional transparent HTTPS MITM proxy (Mode 1 `CONNECT` & Mode 2 DNS-override TLS), multi-provider `/v1/*` aggregator (**ScreenScraper**, **Hasheous**, **IGDB v4**, **SteamGridDB v2**), extensionless SHA-256 CAS media store with LRU eviction, SQLite WAL + FTS5 canonical index, open-dataset/ES-DE/Skyscraper pre-warmers, safe-by-default `.tar.zst` snapshots, and hardened distroless Docker packaging.
 
 ## Quick Start (Docker Compose)
 
@@ -50,6 +50,7 @@ cp config.example.yaml config.yaml
 - **Hasheous** (keyless, enabled by default): `RETROCACHE_HASHEOUS_ENABLED`, `RETROCACHE_HASHEOUS_BASE_URL`
 - **IGDB v4** (auto-enables when set): `RETROCACHE_IGDB_CLIENT_ID`, `RETROCACHE_IGDB_CLIENT_SECRET`, `RETROCACHE_IGDB_ENABLED`
 - **SteamGridDB v2** (auto-enables when set): `RETROCACHE_STEAMGRIDDB_API_KEY`, `RETROCACHE_STEAMGRIDDB_ENABLED`, `RETROCACHE_STEAMGRIDDB_ALLOW_NSFW`, `RETROCACHE_STEAMGRIDDB_ALLOW_HUMOR`
+- **Optional MITM Proxy** (disabled by default): `RETROCACHE_MITM_ENABLED`, `RETROCACHE_MITM_CONNECT_LISTEN_ADDR`, `RETROCACHE_MITM_DNS_TLS_LISTEN_ADDR`, `RETROCACHE_MITM_CA_DIR` (Dockerfile default `/data/ca`; env vars override YAML), `RETROCACHE_MITM_ALLOW_PASSTHROUGH`, `RETROCACHE_MITM_UPSTREAM_DNS`, `RETROCACHE_MITM_INTERCEPT_DOMAINS`
 
 ## Multi-Provider Resolution (`/v1/*`)
 
@@ -73,7 +74,8 @@ You can also target specific providers explicitly via `?fetch=true&providers=has
 
 ### Unified REST API (`/v1/*`)
 - `GET /v1/health`
-- `GET /v1/stats` (storage metrics, ScreenScraper quota snapshot, per-provider status, prewarm status)
+- `GET /v1/stats` (storage metrics, ScreenScraper quota snapshot, per-provider status, prewarm status, MITM status)
+- `GET /v1/ca.crt` (public MITM Root CA PEM download; returns `404` when `mitm.enabled: false`)
 - `GET /v1/systems`
 - `GET /v1/games/lookup` (`crc32`, `md5`, `sha1`, `system`, `filename`, `size`, `screenscraper_id`, `igdb_id`, `steamgriddb_id`, `fetch`, `refresh`, `providers`)
 - `POST /v1/games/lookup/batch` (up to 200 items, `fetch=false` default)
@@ -109,6 +111,40 @@ You can also target specific providers explicitly via `?fetch=true&providers=has
 ./retrocache prewarm --missing-db --provider hasheous
 ./retrocache prewarm --missing-db --provider screenscraper --media box-2D,ss,wheel
 ```
+
+## Transparent HTTPS MITM Proxy (Optional — Unmodified Scrapers)
+
+RetroCache includes an **opt-in** (`mitm.enabled: false` by default) transparent HTTPS MITM proxy so unmodified scrapers (ES-DE, Skyscraper, Skraper, Batocera, RetroBat) that hardcode `https://api.screenscraper.fr` can cache transparently without code changes.
+
+> **Endpoint Scope**: MITM interception serves the 12 core ScreenScraper `/api2/*.php` endpoints (`jeuInfos`, `ssuserInfos`, `jeuRecherche`, 5 static list endpoints, 5 media endpoints) plus `/medias/*`. Any non-allowlisted domain is rejected with `403 Forbidden` by default (`mitm.allow_passthrough: false`), and leaf certificates are strictly minted only for `mitm.intercept_domains`.
+
+### 1. Initialize & Distribute the Local Root CA
+
+```bash
+# Optional: pre-initialize or inspect the Root CA (config-only, never touches SQLite)
+./retrocache ca init
+./retrocache ca info
+./retrocache ca export -o retrocache-ca.crt
+
+# Or download from a running RetroCache instance with mitm.enabled=true:
+curl -fsSL http://<retrocache-host>:8080/v1/ca.crt -o retrocache-ca.crt
+```
+
+Trust `retrocache-ca.crt` on your scraping client device (e.g. Debian/Ubuntu/SteamOS/Batocera: `/usr/local/share/ca-certificates/retrocache-ca.crt` + `sudo update-ca-certificates`, or `SSL_CERT_FILE=/path/to/retrocache-ca.crt` for single-command runs).
+
+### 2. Choose an Interception Mode
+
+- **Mode 1 — Explicit HTTP `CONNECT` Proxy (`:8888`, recommended for PC / Steam Deck / Linux)**:
+  Set **both** `HTTPS_PROXY` and `HTTP_PROXY` on the scraper process so both HTTPS API calls and any legacy HTTP media links route through RetroCache:
+  ```bash
+  HTTP_PROXY=http://<retrocache-host>:8888 \
+  HTTPS_PROXY=http://<retrocache-host>:8888 \
+  es-de
+  ```
+- **Mode 2 — DNS-Override Direct TLS Listener (`:8443`, recommended for handhelds without proxy settings)**:
+  1. Set `mitm.upstream_dns: "1.1.1.1:53"` (or `8.8.8.8:53`) in RetroCache so RetroCache itself bypasses your LAN DNS override and never loops (RetroCache also guards against loops with `X-RetroCache-Hop: 1` → `508 Loop Detected`).
+  2. Map host port `443` to container port `8443` (`443:8443` in `docker-compose.yml`, which stays compatible with `cap_drop: [ALL]`).
+  3. Add local DNS A/AAAA records in Pi-hole or your router pointing `api.screenscraper.fr`, `www.screenscraper.fr`, `neoclone.screenscraper.fr`, `media.screenscraper.fr`, `medias.screenscraper.fr`, and `screenscraper.fr` to your RetroCache host IP.
 
 ## Reverse Proxy Example (Caddy)
 

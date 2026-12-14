@@ -16,12 +16,60 @@ type TransportOptions struct {
 	AllowedDomains   []string // Defaults to ["screenscraper.fr"] when empty
 	AllowLoopback    bool     // Enabled in tests with httptest.NewServer/NewTLSServer
 	DisableRedirects bool     // Rejects all redirects (e.g. OAuth2 token POST)
+	AddHopHeader     bool     // Sets X-RetroCache-Hop: 1 on outbound requests to detect MITM DNS loops
 	RequestTimeout   time.Duration
+}
+
+// HopHeaderName is stamped on outbound upstream requests when MITM is enabled to prevent DNS loops.
+const HopHeaderName = "X-RetroCache-Hop"
+
+// NewCustomResolver returns a Go-native *net.Resolver targeting upstreamDNS (handling IPv4,
+// bare or bracketed IPv6, and host:port, defaulting empty/omitted port to 53). Returns nil if empty.
+func NewCustomResolver(upstreamDNS string) *net.Resolver {
+	dnsAddr := strings.TrimSpace(upstreamDNS)
+	if dnsAddr == "" {
+		return nil
+	}
+	if strings.HasPrefix(dnsAddr, "[") && strings.HasSuffix(dnsAddr, "]") {
+		host := strings.TrimSuffix(strings.TrimPrefix(dnsAddr, "["), "]")
+		dnsAddr = net.JoinHostPort(host, "53")
+	} else if h, p, err := net.SplitHostPort(dnsAddr); err == nil {
+		if p == "" {
+			p = "53"
+		}
+		dnsAddr = net.JoinHostPort(h, p)
+	} else {
+		dnsAddr = net.JoinHostPort(dnsAddr, "53")
+	}
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: 5 * time.Second}
+			return d.DialContext(ctx, network, dnsAddr)
+		},
+	}
+}
+
+type hopHeaderTransport struct {
+	base *http.Transport
+}
+
+func (h *hopHeaderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r2 := req.Clone(req.Context())
+	if r2.Header == nil {
+		r2.Header = make(http.Header)
+	}
+	r2.Header.Set(HopHeaderName, "1")
+	return h.base.RoundTrip(r2)
+}
+
+func (h *hopHeaderTransport) CloseIdleConnections() {
+	h.base.CloseIdleConnections()
 }
 
 // NewHTTPClient constructs an outbound HTTP client with SSRF-guarded redirects
 // (restricting redirects to HTTPS AllowedDomains unless AllowLoopback is set),
-// cross-host auth header stripping, and optional custom upstream DNS.
+// cross-host auth header stripping, optional custom upstream DNS, and optional MITM loop-guard header.
 func NewHTTPClient(opts TransportOptions) *http.Client {
 	allowed := opts.AllowedDomains
 	if len(allowed) == 0 {
@@ -32,17 +80,8 @@ func NewHTTPClient(opts TransportOptions) *http.Client {
 		KeepAlive: 30 * time.Second,
 	}
 
-	if dnsAddr := strings.TrimSpace(opts.UpstreamDNS); dnsAddr != "" {
-		if _, _, err := net.SplitHostPort(dnsAddr); err != nil {
-			dnsAddr = net.JoinHostPort(dnsAddr, "53")
-		}
-		dialer.Resolver = &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				d := &net.Dialer{Timeout: 5 * time.Second}
-				return d.DialContext(ctx, network, dnsAddr)
-			},
-		}
+	if resolver := NewCustomResolver(opts.UpstreamDNS); resolver != nil {
+		dialer.Resolver = resolver
 	}
 
 	tr := &http.Transport{
@@ -56,8 +95,13 @@ func NewHTTPClient(opts TransportOptions) *http.Client {
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
+	var rt http.RoundTripper = tr
+	if opts.AddHopHeader {
+		rt = &hopHeaderTransport{base: tr}
+	}
+
 	return &http.Client{
-		Transport: tr,
+		Transport: rt,
 		Timeout:   opts.RequestTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if opts.DisableRedirects {

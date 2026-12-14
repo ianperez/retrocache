@@ -157,7 +157,9 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 	}
 
 	publicBase := DerivePublicBaseURL(r, s.cfg)
-	mitmMode := isMITMContext(r)
+	mitmMode := IsMITMContext(r)
+	mitmHost := MITMHost(r)
+	interceptDomains := s.cfg.MITM.InterceptDomains
 	cacheKey := buildNormalizedCacheKey("screenscraper", "jeuInfos", q, format)
 	now := s.nowFunc()
 
@@ -186,7 +188,7 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 					if !fresh && s.cfg.Freshness.StaleWhileRevalidate {
 						s.enqueueJeuInfosSWR(cacheKey, q, format)
 					}
-					body := RewriteMediaURLs(raw.Body, format, publicBase, mitmMode)
+					body := RewriteMediaURLsForRequest(raw.Body, format, publicBase, mitmMode, mitmHost, interceptDomains)
 					writeDiagnosticHeaders(w, "HIT", refreshCooldownHit)
 					writeRaw(w, http.StatusOK, raw.ContentType, body)
 					return
@@ -208,7 +210,7 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 						if !storage.IsFresh(game.SystemSlug, game.ReleaseDate, aliasRaw.FetchedAt, now, s.cfg) {
 							s.enqueueJeuInfosSWR(cacheKey, q, format)
 						}
-						body := RewriteMediaURLs(aliasRaw.Body, format, publicBase, mitmMode)
+						body := RewriteMediaURLsForRequest(aliasRaw.Body, format, publicBase, mitmMode, mitmHost, interceptDomains)
 						writeDiagnosticHeaders(w, "HIT-ALIAS", refreshCooldownHit)
 						writeRaw(w, http.StatusOK, aliasRaw.ContentType, body)
 						return
@@ -219,7 +221,7 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 					if storage.IsFresh(game.SystemSlug, game.ReleaseDate, otherRaw.FetchedAt, now, s.cfg) || s.cfg.Freshness.StaleWhileRevalidate {
 						if converted, ct, convErr := ConvertFormat(otherRaw.Body, otherRaw.OutputFormat, format); convErr == nil {
 							s.flusher.TouchResponse(otherRaw.CacheKey, now)
-							body := RewriteMediaURLs(converted, format, publicBase, mitmMode)
+							body := RewriteMediaURLsForRequest(converted, format, publicBase, mitmMode, mitmHost, interceptDomains)
 							writeDiagnosticHeaders(w, "HIT-ALIAS", refreshCooldownHit)
 							writeRaw(w, http.StatusOK, ct, body)
 							return
@@ -235,7 +237,7 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 					(storage.IsFresh(game.SystemSlug, game.ReleaseDate, game.UpdatedAt, now, s.cfg) || s.cfg.Freshness.StaleWhileRevalidate) {
 					roms, _ := s.store.ListGameRomHashes(r.Context(), game.ID)
 					ssSysID := s.resolveSSSystemID(game.SystemSlug)
-					if synth, ct, err := SynthesizeJeuInfos(game, roms, media, ssSysID, format, publicBase, mitmMode, s.cfg.ScreenScraper.AdvertiseMaxThreads); err == nil {
+					if synth, ct, err := SynthesizeJeuInfosForMITM(game, roms, media, ssSysID, format, publicBase, mitmMode, mitmHost, s.cfg.ScreenScraper.AdvertiseMaxThreads); err == nil {
 						writeDiagnosticHeaders(w, "SYNTHETIC", refreshCooldownHit)
 						writeRaw(w, http.StatusOK, ct, synth)
 						return
@@ -255,7 +257,7 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 				media, _ := s.cas.ListGameMedia(r.Context(), game.ID)
 				roms, _ := s.store.ListGameRomHashes(r.Context(), game.ID)
 				ssSysID := s.resolveSSSystemID(game.SystemSlug)
-				if synth, ct, serr := SynthesizeJeuInfos(game, roms, media, ssSysID, format, publicBase, mitmMode, s.cfg.ScreenScraper.AdvertiseMaxThreads); serr == nil {
+				if synth, ct, serr := SynthesizeJeuInfosForMITM(game, roms, media, ssSysID, format, publicBase, mitmMode, mitmHost, s.cfg.ScreenScraper.AdvertiseMaxThreads); serr == nil {
 					writeDiagnosticHeaders(w, "SYNTHETIC", refreshCooldownHit)
 					writeRaw(w, http.StatusOK, ct, synth)
 					return
@@ -272,7 +274,7 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if raw.StatusCode == http.StatusOK {
-		body := RewriteMediaURLs(raw.Body, format, publicBase, mitmMode)
+		body := RewriteMediaURLsForRequest(raw.Body, format, publicBase, mitmMode, mitmHost, interceptDomains)
 		writeDiagnosticHeaders(w, "MISS", refreshCooldownHit)
 		writeRaw(w, http.StatusOK, raw.ContentType, body)
 		return
@@ -524,7 +526,9 @@ func (s *Service) handleSimpleCachedEndpoint(
 	}
 
 	publicBase := DerivePublicBaseURL(r, s.cfg)
-	mitmMode := isMITMContext(r)
+	mitmMode := IsMITMContext(r)
+	mitmHost := MITMHost(r)
+	interceptDomains := s.cfg.MITM.InterceptDomains
 	cacheKey := buildNormalizedCacheKey("screenscraper", endpointName, q, format)
 	now := s.nowFunc()
 
@@ -533,7 +537,7 @@ func (s *Service) handleSimpleCachedEndpoint(
 			s.flusher.TouchResponse(raw.CacheKey, now)
 			body := raw.Body
 			if rewriteURLs && raw.StatusCode == http.StatusOK {
-				body = RewriteMediaURLs(body, format, publicBase, mitmMode)
+				body = RewriteMediaURLsForRequest(body, format, publicBase, mitmMode, mitmHost, interceptDomains)
 			}
 			writeDiagnosticHeaders(w, "HIT", false)
 			writeRaw(w, raw.StatusCode, raw.ContentType, body)
@@ -596,7 +600,7 @@ func (s *Service) handleSimpleCachedEndpoint(
 	raw := val.(*storage.RawResponse)
 	body := raw.Body
 	if rewriteURLs && raw.StatusCode == http.StatusOK {
-		body = RewriteMediaURLs(body, format, publicBase, mitmMode)
+		body = RewriteMediaURLsForRequest(body, format, publicBase, mitmMode, mitmHost, interceptDomains)
 	}
 	writeDiagnosticHeaders(w, "MISS", false)
 	writeRaw(w, raw.StatusCode, raw.ContentType, body)
@@ -1635,8 +1639,36 @@ func isRefreshRequested(r *http.Request) bool {
 	return strings.Contains(strings.ToLower(r.Header.Get("Cache-Control")), "no-cache")
 }
 
-func isMITMContext(r *http.Request) bool {
-	return r.Header.Get("X-RetroCache-Internal-Mode") == "mitm"
+type mitmContextKey struct{}
+
+type mitmContextInfo struct {
+	host string
+}
+
+// WithMITMContext marks an HTTP request context as originating from the trusted internal MITM listener.
+// Using an unexported typed context key prevents reverse-proxy clients from spoofing MITM mode via headers.
+func WithMITMContext(ctx context.Context, host string) context.Context {
+	return context.WithValue(ctx, mitmContextKey{}, mitmContextInfo{
+		host: strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), "."),
+	})
+}
+
+// IsMITMContext reports whether r entered through RetroCache's internal MITM proxy.
+func IsMITMContext(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	_, ok := r.Context().Value(mitmContextKey{}).(mitmContextInfo)
+	return ok
+}
+
+// MITMHost returns the normalized intercepted hostname attached by WithMITMContext, if any.
+func MITMHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	info, _ := r.Context().Value(mitmContextKey{}).(mitmContextInfo)
+	return info.host
 }
 
 func writeDiagnosticHeaders(w http.ResponseWriter, status string, cooldown bool) {

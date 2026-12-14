@@ -5,10 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"time"
 
+	"github.com/ianperez/retrocache/internal/mitm"
 	"github.com/ianperez/retrocache/internal/prewarm"
 	"github.com/ianperez/retrocache/internal/provider"
 	"github.com/ianperez/retrocache/internal/storage"
@@ -26,6 +25,7 @@ type statsResponse struct {
 	Quota     upstream.QuotaSnapshot             `json:"quota"`
 	Providers map[string]provider.ProviderStatus `json:"providers,omitempty"`
 	Prewarm   *prewarm.TrickleStatus             `json:"prewarm,omitempty"`
+	MITM      *mitm.Status                       `json:"mitm,omitempty"`
 }
 
 type sweepResponse struct {
@@ -66,18 +66,29 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		ts := s.trickle.Status()
 		resp.Prewarm = &ts
 	}
+	if s.mitm != nil {
+		ms := s.mitm.Status()
+		resp.MITM = &ms
+	} else {
+		resp.MITM = &mitm.Status{Enabled: false}
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetCA(w http.ResponseWriter, r *http.Request) {
-	caPath := filepath.Join(s.cfg.MITM.CADir, "retrocache-ca.crt")
-	pemBytes, err := os.ReadFile(caPath)
-	if err != nil {
-		writeAPIError(w, http.StatusNotFound, "ca_not_found", "MITM Root CA certificate is not initialized (MITM mode is disabled)", 0)
+	if !s.cfg.MITM.Enabled || s.mitm == nil {
+		writeAPIError(w, http.StatusNotFound, "ca_not_found", "MITM proxy is disabled", 0)
+		return
+	}
+	pemBytes := s.mitm.CertPEM()
+	if len(pemBytes) == 0 {
+		writeAPIError(w, http.StatusNotFound, "ca_not_found", "MITM Root CA certificate is not initialized", 0)
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-pem-file")
 	w.Header().Set("Content-Disposition", `attachment; filename="retrocache-ca.crt"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(pemBytes)
 }

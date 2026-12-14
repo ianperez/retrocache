@@ -15,8 +15,8 @@ import (
 )
 
 var (
-	// Matches ScreenScraper URLs including PHP json_encode escaped slashes (\/) and XML &amp; entities.
-	ssURLRe = regexp.MustCompile(`https?:\\?/\\?/(?:[a-zA-Z0-9-]+\.)?screenscraper\.fr\\?/(api2|medias)\\?/[^"'\s<>]+`)
+	// Matches ScreenScraper URLs (including multi-label subdomains, optional port, PHP \/ escaping, and XML &amp;).
+	ssURLRe = regexp.MustCompile(`https?:\\?/\\?/(?:[a-zA-Z0-9-]+\.)*screenscraper\.fr(?::\d+)?\\?/(api2|medias)\\?/[^"'\s<>]+`)
 
 	// Matches XML <maxthreads>...</maxthreads> tags for ssuserInfos rewriting.
 	xmlMaxThreadsRe = regexp.MustCompile(`(?i)(<maxthreads[^>]*>)\s*\d+\s*(</maxthreads>)`)
@@ -87,14 +87,85 @@ func AssertNoSecretLeak(body []byte, secrets ...string) error {
 }
 
 // RewriteMediaURLs rewrites ScreenScraper /api2/... and /medias/... URLs inside a cached response
-// to point at publicBaseURL in reverse-proxy mode, or preserves https://www.screenscraper.fr in MITM mode.
+// to point at publicBaseURL in reverse-proxy mode, or upgrades http->https in MITM mode.
 func RewriteMediaURLs(body []byte, format, publicBaseURL string, mitmMode bool) []byte {
-	if mitmMode || strings.TrimSpace(publicBaseURL) == "" {
+	return RewriteMediaURLsForRequest(body, format, publicBaseURL, mitmMode, "", nil)
+}
+
+// RewriteMediaURLsForRequest rewrites ScreenScraper media URLs for either reverse-proxy mode
+// (swapping scheme+host to publicBaseURL) or MITM mode (upgrading http:// -> https://, stripping :80,
+// preserving percent-encoding, and redirecting any non-intercepted subdomain to mitmHost/interceptDomains[0]).
+func RewriteMediaURLsForRequest(body []byte, format, publicBaseURL string, mitmMode bool, mitmHost string, interceptDomains []string) []byte {
+	isJSON := strings.EqualFold(format, "json")
+	isXML := strings.EqualFold(format, "xml")
+
+	if mitmMode {
+		interceptSet := make(map[string]struct{}, len(interceptDomains))
+		for _, d := range interceptDomains {
+			if norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), "."); norm != "" {
+				interceptSet[norm] = struct{}{}
+			}
+		}
+		fallbackHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(mitmHost)), ".")
+		if fallbackHost == "" && len(interceptDomains) > 0 {
+			fallbackHost = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(interceptDomains[0])), ".")
+		}
+
+		return ssURLRe.ReplaceAllFunc(body, func(match []byte) []byte {
+			raw := string(match)
+			hadEscapedSlashes := isJSON && strings.Contains(raw, `\/`)
+			hadXMLEntities := isXML && strings.Contains(raw, `&amp;`)
+
+			unescaped := raw
+			if hadEscapedSlashes {
+				unescaped = strings.ReplaceAll(unescaped, `\/`, `/`)
+			}
+			if hadXMLEntities {
+				unescaped = strings.ReplaceAll(unescaped, `&amp;`, `&`)
+			}
+
+			u, err := url.Parse(unescaped)
+			if err != nil {
+				return match
+			}
+
+			changed := false
+			hostOnly := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+			port := u.Port()
+
+			if strings.EqualFold(u.Scheme, "http") {
+				u.Scheme = "https"
+				if port == "80" {
+					u.Host = hostOnly
+					port = ""
+				}
+				changed = true
+			}
+			if len(interceptSet) > 0 && fallbackHost != "" {
+				if _, ok := interceptSet[hostOnly]; !ok {
+					u.Host = fallbackHost
+					changed = true
+				}
+			}
+			if !changed {
+				return match
+			}
+
+			rebuilt := u.String()
+			if hadEscapedSlashes {
+				rebuilt = strings.ReplaceAll(rebuilt, `/`, `\/`)
+			}
+			if hadXMLEntities {
+				rebuilt = strings.ReplaceAll(rebuilt, `&`, `&amp;`)
+			}
+			return []byte(rebuilt)
+		})
+	}
+
+	if strings.TrimSpace(publicBaseURL) == "" {
 		return body
 	}
 	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
-	isJSON := strings.EqualFold(format, "json")
-	isXML := strings.EqualFold(format, "xml")
 
 	return ssURLRe.ReplaceAllFunc(body, func(match []byte) []byte {
 		raw := string(match)
@@ -113,8 +184,8 @@ func RewriteMediaURLs(body []byte, format, publicBaseURL string, mitmMode bool) 
 		if err != nil {
 			return match
 		}
-		// Keep path (/api2/... or /medias/...) and scrubbed query string, swap scheme+host to publicBaseURL.
-		target := base + u.Path
+		// Keep escaped path (/api2/... or /medias/...) and scrubbed query string, swap scheme+host to publicBaseURL.
+		target := base + u.EscapedPath()
 		if u.RawQuery != "" {
 			target += "?" + u.RawQuery
 		}

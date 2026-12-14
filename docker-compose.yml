@@ -9,6 +9,9 @@ services:
     stop_grace_period: 25s
     ports:
       - "8080:8080"
+      # Optional Phase 4 MITM proxy ports (uncomment when RETROCACHE_MITM_ENABLED=true):
+      # - "8888:8888"   # Mode 1: Explicit HTTP CONNECT proxy (HTTPS_PROXY / HTTP_PROXY)
+      # - "443:8443"    # Mode 2: DNS-override direct TLS listener (host port 443 -> container 8443; compatible with cap_drop: [ALL])
     env_file:
       - path: .env
         required: false
@@ -16,9 +19,11 @@ services:
       RETROCACHE_LISTEN_ADDR: ":8080"
       RETROCACHE_DB_PATH: "/data/retrocache.db"
       RETROCACHE_MEDIA_DIR: "/media"
+      RETROCACHE_MITM_CA_DIR: "/data/ca"
       RETROCACHE_LOG_FORMAT: "json"
       # Optional: mount a custom config.yaml readable by UID 65532 (chmod 0644) and set:
       # RETROCACHE_CONFIG: "/config/config.yaml"
+      # Note: RETROCACHE_* environment variables (including RETROCACHE_MITM_CA_DIR) override YAML values.
     volumes:
       # Named volumes work out of the box with distroless nonroot (UID/GID 65532).
       # To use host bind mounts instead, create and chown the directories first:

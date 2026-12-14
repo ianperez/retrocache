@@ -1,0 +1,15 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+data/
+media/
+retrocache
+*.db
+*.db-wal
+*.db-shm
+*.tar.zst
+*.log
+*.tmp
+.DS_Store

@@ -391,8 +391,8 @@ func TestSnapshotSafeByDefaultScrubbingRoundTripAndSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportSnapshot (safe default) failed: %v", err)
 	}
-	if !manifest.Redistributable || manifest.ContainsScreenScraper {
-		t.Fatalf("expected redistributable=true contains_screenscraper=false, got %+v", manifest)
+	if !manifest.Redistributable || len(manifest.ContainsRestrictedProviders) != 0 {
+		t.Fatalf("expected redistributable=true contains_restricted_providers=[], got %+v", manifest)
 	}
 	if manifest.Counts.Games != 1 || manifest.Counts.MediaBlobs != 1 || manifest.Counts.RawResponses != 0 {
 		t.Fatalf("expected 1 game, 1 ES-DE blob, 0 raw SS responses; got %+v", manifest.Counts)
@@ -426,22 +426,22 @@ func TestSnapshotSafeByDefaultScrubbingRoundTripAndSecurity(t *testing.T) {
 		t.Fatalf("expected 1 ES-DE box-2D media after import, got %+v", media)
 	}
 
-	// Export with --include-screenscraper -> verify warning banner + redistributable=false + SS entries preserved!
+	// Export with --include-restricted -> verify warning banner + redistributable=false + SS entries preserved!
 	var warnBuf bytes.Buffer
 	personalSnap := filepath.Join(tmp, "personal-backup.tar.zst")
 	pManifest, err := prewarm.ExportSnapshot(ctx, srcStore, srcCAS, srcFlusher, prewarm.SnapshotExportOptions{
-		OutputPath:           personalSnap,
-		IncludeScreenScraper: true,
-		WarningWriter:        &warnBuf,
+		OutputPath:        personalSnap,
+		IncludeRestricted: true,
+		WarningWriter:     &warnBuf,
 	}, nil)
 	if err != nil {
 		t.Fatalf("ExportSnapshot (personal) failed: %v", err)
 	}
-	if pManifest.Redistributable || !pManifest.ContainsScreenScraper || pManifest.Counts.Games != 2 || pManifest.Counts.RawResponses != 1 {
+	if pManifest.Redistributable || len(pManifest.ContainsRestrictedProviders) != 1 || pManifest.ContainsRestrictedProviders[0] != "screenscraper" || pManifest.Counts.Games != 2 || pManifest.Counts.RawResponses != 1 {
 		t.Fatalf("unexpected personal backup manifest: %+v", pManifest)
 	}
-	if !strings.Contains(warnBuf.String(), prewarm.ScreenScraperTermsURL) || !strings.Contains(warnBuf.String(), prewarm.ScreenScraperLicenseURL) {
-		t.Fatalf("expected ScreenScraper T&C and license URLs in warning, got: %s", warnBuf.String())
+	if !strings.Contains(warnBuf.String(), prewarm.ScreenScraperTermsURL) || !strings.Contains(warnBuf.String(), prewarm.ScreenScraperLicenseURL) || !strings.Contains(warnBuf.String(), prewarm.IGDBTermsURL) || !strings.Contains(warnBuf.String(), prewarm.SteamGridDBTermsURL) {
+		t.Fatalf("expected restricted provider T&C URLs in warning, got: %s", warnBuf.String())
 	}
 
 	// Security test 1: Zip-slip tar entry must be rejected!
@@ -773,6 +773,118 @@ func TestLogiqxXMLDATCloneOfMAMEZipAndCharset(t *testing.T) {
 	st, err := mgr.RunSync(ctx, prewarm.TrickleRequest{Mode: "dat", Path: pspZipPath, Limit: 5})
 	if err != nil || st.Total != 1 || st.Hits != 1 {
 		t.Fatalf("expected trickle dat mode on .zip to find 1 ROM & hit cache, got st=%+v err=%v", st, err)
+	}
+}
+
+func TestSnapshotScrubsIGDBSteamGridDBPreservesHasheousAndProvenance(t *testing.T) {
+	ctx := context.Background()
+	_, _, srcStore, srcCAS, srcFlusher := openPrewarmEnv(t)
+
+	// 1. Hasheous game with cross-reference IDs (igdb_id=1070, steamgriddb_id=36886) -> open source!
+	igdbID := int64(1070)
+	sgdbID := int64(36886)
+	gid, err := srcStore.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "Super Mario World",
+		Description:    "Hasheous open AI summary.",
+		IGDBID:         &igdbID,
+		SteamGridDBID:  &sgdbID,
+		Source:         "hasheous",
+		FieldSources: map[string]string{
+			"igdb_id":        "hasheous",
+			"steamgriddb_id": "hasheous",
+		},
+		RomHashes: []storage.RomHash{{CRC32: "B19ED489", Source: "hasheous"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Enrich same game with IGDB restricted description & alt_titles!
+	if _, err := srcStore.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "Super Mario World",
+		Description:    "IGDB restricted summary.",
+		AltTitles:      []string{"Super Mario Bros. 4"},
+		Developer:      "Nintendo EAD",
+		IGDBID:         &igdbID,
+		Source:         "igdb",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Pure IGDB-only game -> must be completely removed from safe snapshot!
+	igdbOnly := int64(9999)
+	if _, err := srcStore.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "IGDB Exclusive Entry",
+		Description:    "Restricted only.",
+		IGDBID:         &igdbOnly,
+		Source:         "igdb",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = srcStore.PutRawResponse(ctx, &storage.RawResponse{
+		CacheKey: "igdb-raw-1", Provider: "igdb", Endpoint: "games", OutputFormat: "json",
+		StatusCode: 200, ContentType: "application/json", Body: []byte(`{"id":1070}`), GameID: &gid,
+	})
+
+	tmp := t.TempDir()
+	// Safe default export -> strips IGDB fields/alt_titles/raw/exclusive game while preserving Hasheous game & IDs!
+	safeSnap := filepath.Join(tmp, "safe-multi.tar.zst")
+	manifest, err := prewarm.ExportSnapshot(ctx, srcStore, srcCAS, srcFlusher, prewarm.SnapshotExportOptions{
+		OutputPath: safeSnap,
+	}, nil)
+	if err != nil {
+		t.Fatalf("safe ExportSnapshot failed: %v", err)
+	}
+	if !manifest.Redistributable || len(manifest.ContainsRestrictedProviders) != 0 || manifest.Counts.Games != 1 || manifest.Counts.RawResponses != 0 {
+		t.Fatalf("unexpected safe multi-provider manifest: %+v", manifest)
+	}
+
+	_, _, dstStore, dstCAS, _ := openPrewarmEnv(t)
+	if _, err := prewarm.ImportSnapshot(ctx, dstStore, dstCAS, prewarm.SnapshotImportOptions{InputPath: safeSnap}, nil); err != nil {
+		t.Fatalf("ImportSnapshot safe failed: %v", err)
+	}
+	g, err := dstStore.LookupGame(ctx, storage.LookupQuery{SystemSlug: "snes", CRC32: "B19ED489"})
+	if err != nil || g == nil {
+		t.Fatalf("expected Hasheous game preserved after safe export/import, got g=%v err=%v", g, err)
+	}
+	if g.Description != "" || g.Developer != "" || len(g.AltTitles) != 0 {
+		t.Fatalf("expected IGDB description/developer/alt_titles scrubbed, got desc=%q dev=%q alts=%v", g.Description, g.Developer, g.AltTitles)
+	}
+	if g.IGDBID == nil || *g.IGDBID != 1070 || g.SteamGridDBID == nil || *g.SteamGridDBID != 36886 {
+		t.Fatalf("expected Hasheous-attributed igdb_id/steamgriddb_id preserved, got igdb=%v sgdb=%v", g.IGDBID, g.SteamGridDBID)
+	}
+
+	// Personal backup (--include-restricted) -> import -> re-export safe MUST preserve provenance!
+	personalSnap := filepath.Join(tmp, "personal-multi.tar.zst")
+	var warn bytes.Buffer
+	pMan, err := prewarm.ExportSnapshot(ctx, srcStore, srcCAS, srcFlusher, prewarm.SnapshotExportOptions{
+		OutputPath:        personalSnap,
+		IncludeRestricted: true,
+		WarningWriter:     &warn,
+	}, nil)
+	if err != nil {
+		t.Fatalf("personal ExportSnapshot failed: %v", err)
+	}
+	if pMan.Redistributable || len(pMan.ContainsRestrictedProviders) != 1 || pMan.ContainsRestrictedProviders[0] != "igdb" {
+		t.Fatalf("expected contains_restricted_providers=[igdb], got %+v", pMan)
+	}
+
+	_, _, dst2Store, dst2CAS, dst2Flusher := openPrewarmEnv(t)
+	if _, err := prewarm.ImportSnapshot(ctx, dst2Store, dst2CAS, prewarm.SnapshotImportOptions{InputPath: personalSnap}, nil); err != nil {
+		t.Fatalf("ImportSnapshot personal failed: %v", err)
+	}
+	reSafeSnap := filepath.Join(tmp, "re-safe.tar.zst")
+	reMan, err := prewarm.ExportSnapshot(ctx, dst2Store, dst2CAS, dst2Flusher, prewarm.SnapshotExportOptions{
+		OutputPath: reSafeSnap,
+	}, nil)
+	if err != nil {
+		t.Fatalf("re-export safe failed: %v", err)
+	}
+	if !reMan.Redistributable || reMan.Counts.Games != 1 {
+		t.Fatalf("expected provenance-preserving re-export to keep Hasheous game and scrub IGDB, got %+v", reMan)
 	}
 }
 

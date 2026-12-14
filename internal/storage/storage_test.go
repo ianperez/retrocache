@@ -372,3 +372,81 @@ func TestNormalizeTitleTrailingArticlesAndBackfillMigration(t *testing.T) {
 		t.Fatalf("expected LaunchBox 'The 7th Saga' to merge onto backfilled game %d, got new ID %d", gid, mergedID)
 	}
 }
+
+func TestPerSystemIGDBAndSteamGridDBIDsAndCollisionGuards(t *testing.T) {
+	ctx := context.Background()
+	sysReg, err := config.LoadEmbeddedSystems()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(ctx, filepath.Join(t.TempDir(), "multi.db"), sysReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// 1. Multi-platform game: Chrono Trigger on SNES and PS1 share igdb_id=426 and steamgriddb_id=5000!
+	igdbID := int64(426)
+	sgdbID := int64(5000)
+	snesID, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "Chrono Trigger",
+		IGDBID:         &igdbID,
+		SteamGridDBID:  &sgdbID,
+		Source:         "igdb",
+		RomHashes:      []storage.RomHash{{CRC32: "2D206BF7", Source: "libretro"}},
+	})
+	if err != nil {
+		t.Fatalf("upsert snes Chrono Trigger: %v", err)
+	}
+	psxID, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "psx",
+		CanonicalTitle: "Chrono Trigger",
+		IGDBID:         &igdbID,
+		SteamGridDBID:  &sgdbID,
+		Source:         "igdb",
+		RomHashes:      []storage.RomHash{{CRC32: "11223344", Source: "libretro"}},
+	})
+	if err != nil {
+		t.Fatalf("upsert psx Chrono Trigger sharing igdb_id/steamgriddb_id: %v", err)
+	}
+	if snesID == psxID {
+		t.Fatal("expected distinct game rows for snes and psx Chrono Trigger")
+	}
+
+	// 2. Lookup by igdb_id WITH system disambiguates cleanly; WITHOUT system rejects ambiguity!
+	gSNES, err := store.LookupGame(ctx, storage.LookupQuery{SystemSlug: "snes", IGDBID: 426})
+	if err != nil || gSNES == nil || gSNES.ID != snesID {
+		t.Fatalf("expected snes Chrono Trigger by (snes, igdb_id=426), got %+v err=%v", gSNES, err)
+	}
+	gAmbig, err := store.LookupGame(ctx, storage.LookupQuery{IGDBID: 426})
+	if err != nil || gAmbig != nil {
+		t.Fatalf("expected nil on ambiguous cross-system igdb_id=426 lookup, got %+v err=%v", gAmbig, err)
+	}
+
+	// 3. Collision guard on cur.SystemSlug: another SNES row matching by hash cannot steal igdb_id=426!
+	hackID, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "Chrono Trigger MSU-1 Hack",
+		Source:         "libretro",
+		RomHashes:      []storage.RomHash{{SHA1: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Source: "libretro"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hash-only Hasheous upsert (SystemSlug="") matches hackID on snes, carries colliding igdb_id=426 -> must NOT fail UNIQUE and must preserve rom_hashes.system_slug='snes'!
+	gotID, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "",
+		CanonicalTitle: "Chrono Trigger MSU-1 Hack",
+		IGDBID:         &igdbID,
+		Source:         "hasheous",
+		RomHashes:      []storage.RomHash{{SHA1: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", CRC32: "CAFEBABE", Source: "hasheous"}},
+	})
+	if err != nil || gotID != hackID {
+		t.Fatalf("expected collision-guarded merge onto hackID=%d, got id=%d err=%v", hackID, gotID, err)
+	}
+	byCRC, err := store.LookupGame(ctx, storage.LookupQuery{SystemSlug: "snes", CRC32: "CAFEBABE"})
+	if err != nil || byCRC == nil || byCRC.ID != hackID {
+		t.Fatalf("expected CRC32 CAFEBABE indexed under existing system_slug='snes', got %+v err=%v", byCRC, err)
+	}
+}

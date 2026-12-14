@@ -38,9 +38,52 @@ func (d Duration) MarshalYAML() (any, error) {
 type Config struct {
 	Server        ServerConfig        `yaml:"server"`
 	Storage       StorageConfig       `yaml:"storage"`
+	Providers     ProvidersConfig     `yaml:"providers"`
 	ScreenScraper ScreenScraperConfig `yaml:"screenscraper"`
+	Hasheous      HasheousConfig      `yaml:"hasheous"`
+	IGDB          IGDBConfig          `yaml:"igdb"`
+	SteamGridDB   SteamGridDBConfig   `yaml:"steamgriddb"`
 	Freshness     FreshnessConfig     `yaml:"freshness"`
 	MITM          MITMConfig          `yaml:"mitm"`
+}
+
+// ProvidersConfig controls multi-provider resolution order for unified /v1/* endpoints.
+type ProvidersConfig struct {
+	Order []string `yaml:"order"`
+}
+
+// HasheousConfig holds keyless ROM hash-to-ID lookup settings (hasheous.org or self-hosted).
+type HasheousConfig struct {
+	Enabled          bool     `yaml:"enabled"`
+	BaseURL          string   `yaml:"base_url"`
+	MaxThreads       int      `yaml:"max_threads"`
+	MaxRPM           int      `yaml:"max_rpm"`
+	NegativeCacheTTL Duration `yaml:"negative_cache_ttl"`
+}
+
+// IGDBConfig holds Twitch OAuth2 + IGDB v4 metadata and artwork settings.
+type IGDBConfig struct {
+	Enabled          *bool    `yaml:"enabled"` // nil = auto-enable when client_id & client_secret are set
+	BaseURL          string   `yaml:"base_url"`
+	AuthURL          string   `yaml:"auth_url"`
+	ImageBaseURL     string   `yaml:"image_base_url"`
+	ClientID         string   `yaml:"client_id"`
+	ClientSecret     string   `yaml:"client_secret"`
+	MaxThreads       int      `yaml:"max_threads"`
+	MaxRPM           int      `yaml:"max_rpm"`
+	NegativeCacheTTL Duration `yaml:"negative_cache_ttl"`
+}
+
+// SteamGridDBConfig holds SteamGridDB v2 community artwork provider settings.
+type SteamGridDBConfig struct {
+	Enabled          *bool    `yaml:"enabled"` // nil = auto-enable when api_key is set
+	BaseURL          string   `yaml:"base_url"`
+	APIKey           string   `yaml:"api_key"`
+	MaxThreads       int      `yaml:"max_threads"`
+	MaxRPM           int      `yaml:"max_rpm"`
+	AllowNSFW        bool     `yaml:"allow_nsfw"`
+	AllowHumor       bool     `yaml:"allow_humor"`
+	NegativeCacheTTL Duration `yaml:"negative_cache_ttl"`
 }
 
 // ServerConfig controls HTTP server networking, auth, CORS, and logging.
@@ -151,6 +194,9 @@ func Default() *Config {
 				},
 			},
 		},
+		Providers: ProvidersConfig{
+			Order: []string{"screenscraper", "hasheous", "igdb", "steamgriddb"},
+		},
 		ScreenScraper: ScreenScraperConfig{
 			BaseURL:                   "https://api.screenscraper.fr/api2",
 			MediaBaseURL:              "https://neoclone.screenscraper.fr",
@@ -169,6 +215,31 @@ func Default() *Config {
 			UserInfoCacheTTL:          Duration{5 * time.Minute},
 			SynthesizeMode:            "prefer_prewarm",
 			PreferPrewarmRequireMedia: true,
+		},
+		Hasheous: HasheousConfig{
+			Enabled:          true,
+			BaseURL:          "https://hasheous.org",
+			MaxThreads:       2,
+			MaxRPM:           60,
+			NegativeCacheTTL: Duration{24 * time.Hour},
+		},
+		IGDB: IGDBConfig{
+			Enabled:          nil,
+			BaseURL:          "https://api.igdb.com/v4",
+			AuthURL:          "https://id.twitch.tv/oauth2/token",
+			ImageBaseURL:     "https://images.igdb.com/igdb/image/upload",
+			MaxThreads:       2,
+			MaxRPM:           180,
+			NegativeCacheTTL: Duration{24 * time.Hour},
+		},
+		SteamGridDB: SteamGridDBConfig{
+			Enabled:          nil,
+			BaseURL:          "https://www.steamgriddb.com/api/v2",
+			MaxThreads:       2,
+			MaxRPM:           60,
+			AllowNSFW:        false,
+			AllowHumor:       false,
+			NegativeCacheTTL: Duration{24 * time.Hour},
 		},
 		Freshness: FreshnessConfig{
 			ImmutableCutoffYear:  2015,
@@ -222,6 +293,11 @@ func applyEnvOverrides(cfg *Config) {
 			*dst = v
 		}
 	}
+	setNonEmptyStr := func(env string, dst *string) {
+		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
+			*dst = strings.TrimSpace(v)
+		}
+	}
 	setInt := func(env string, dst *int) {
 		if v, ok := os.LookupEnv(env); ok {
 			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
@@ -230,34 +306,78 @@ func applyEnvOverrides(cfg *Config) {
 		}
 	}
 	setBool := func(env string, dst *bool) {
-		if v, ok := os.LookupEnv(env); ok {
+		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
 			if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
 				*dst = b
 			}
 		}
 	}
+	setBoolPtr := func(env string, dst **bool) {
+		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
+			if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+				*dst = &b
+			}
+		}
+	}
+	setCSV := func(env string, dst *[]string) {
+		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
+			var parts []string
+			for _, p := range strings.Split(v, ",") {
+				if t := strings.ToLower(strings.TrimSpace(p)); t != "" {
+					parts = append(parts, t)
+				}
+			}
+			if len(parts) > 0 {
+				*dst = parts
+			}
+		}
+	}
 
-	setStr("RETROCACHE_LISTEN_ADDR", &cfg.Server.ListenAddr)
+	setNonEmptyStr("RETROCACHE_LISTEN_ADDR", &cfg.Server.ListenAddr)
 	setStr("RETROCACHE_PUBLIC_BASE_URL", &cfg.Server.PublicBaseURL)
 	setStr("RETROCACHE_API_KEY", &cfg.Server.APIKey)
-	setStr("RETROCACHE_LOG_FORMAT", &cfg.Server.LogFormat)
-	setStr("RETROCACHE_LOG_LEVEL", &cfg.Server.LogLevel)
+	setNonEmptyStr("RETROCACHE_LOG_FORMAT", &cfg.Server.LogFormat)
+	setNonEmptyStr("RETROCACHE_LOG_LEVEL", &cfg.Server.LogLevel)
 
-	setStr("RETROCACHE_DB_PATH", &cfg.Storage.DBPath)
-	setStr("RETROCACHE_MEDIA_DIR", &cfg.Storage.MediaDir)
+	setNonEmptyStr("RETROCACHE_DB_PATH", &cfg.Storage.DBPath)
+	setNonEmptyStr("RETROCACHE_MEDIA_DIR", &cfg.Storage.MediaDir)
 
-	setStr("RETROCACHE_SCREENSCRAPER_BASE_URL", &cfg.ScreenScraper.BaseURL)
+	setCSV("RETROCACHE_PROVIDERS_ORDER", &cfg.Providers.Order)
+
+	setNonEmptyStr("RETROCACHE_SCREENSCRAPER_BASE_URL", &cfg.ScreenScraper.BaseURL)
 	setStr("RETROCACHE_SCREENSCRAPER_DEVID", &cfg.ScreenScraper.DevID)
 	setStr("RETROCACHE_SCREENSCRAPER_DEVPASSWORD", &cfg.ScreenScraper.DevPassword)
-	setStr("RETROCACHE_SCREENSCRAPER_SOFTNAME", &cfg.ScreenScraper.SoftName)
+	setNonEmptyStr("RETROCACHE_SCREENSCRAPER_SOFTNAME", &cfg.ScreenScraper.SoftName)
 	setStr("RETROCACHE_SCREENSCRAPER_SSID", &cfg.ScreenScraper.SSID)
 	setStr("RETROCACHE_SCREENSCRAPER_SSPASSWORD", &cfg.ScreenScraper.SSPassword)
-	setStr("RETROCACHE_SCREENSCRAPER_CREDENTIAL_MODE", &cfg.ScreenScraper.CredentialMode)
+	setNonEmptyStr("RETROCACHE_SCREENSCRAPER_CREDENTIAL_MODE", &cfg.ScreenScraper.CredentialMode)
 	setInt("RETROCACHE_SCREENSCRAPER_MAX_THREADS", &cfg.ScreenScraper.MaxThreads)
 	setInt("RETROCACHE_SCREENSCRAPER_MAX_RPM", &cfg.ScreenScraper.MaxRPM)
 	setInt("RETROCACHE_SCREENSCRAPER_ADVERTISE_MAX_THREADS", &cfg.ScreenScraper.AdvertiseMaxThreads)
-	setStr("RETROCACHE_SCREENSCRAPER_SYNTHESIZE_MODE", &cfg.ScreenScraper.SynthesizeMode)
+	setNonEmptyStr("RETROCACHE_SCREENSCRAPER_SYNTHESIZE_MODE", &cfg.ScreenScraper.SynthesizeMode)
 	setBool("RETROCACHE_SCREENSCRAPER_PREFER_PREWARM_REQUIRE_MEDIA", &cfg.ScreenScraper.PreferPrewarmRequireMedia)
+
+	setBool("RETROCACHE_HASHEOUS_ENABLED", &cfg.Hasheous.Enabled)
+	setNonEmptyStr("RETROCACHE_HASHEOUS_BASE_URL", &cfg.Hasheous.BaseURL)
+	setInt("RETROCACHE_HASHEOUS_MAX_THREADS", &cfg.Hasheous.MaxThreads)
+	setInt("RETROCACHE_HASHEOUS_MAX_RPM", &cfg.Hasheous.MaxRPM)
+
+	setBoolPtr("RETROCACHE_IGDB_ENABLED", &cfg.IGDB.Enabled)
+	setNonEmptyStr("RETROCACHE_IGDB_BASE_URL", &cfg.IGDB.BaseURL)
+	setNonEmptyStr("RETROCACHE_IGDB_AUTH_URL", &cfg.IGDB.AuthURL)
+	setNonEmptyStr("RETROCACHE_IGDB_IMAGE_BASE_URL", &cfg.IGDB.ImageBaseURL)
+	setStr("RETROCACHE_IGDB_CLIENT_ID", &cfg.IGDB.ClientID)
+	setStr("RETROCACHE_IGDB_CLIENT_SECRET", &cfg.IGDB.ClientSecret)
+	setInt("RETROCACHE_IGDB_MAX_THREADS", &cfg.IGDB.MaxThreads)
+	setInt("RETROCACHE_IGDB_MAX_RPM", &cfg.IGDB.MaxRPM)
+
+	setBoolPtr("RETROCACHE_STEAMGRIDDB_ENABLED", &cfg.SteamGridDB.Enabled)
+	setNonEmptyStr("RETROCACHE_STEAMGRIDDB_BASE_URL", &cfg.SteamGridDB.BaseURL)
+	setStr("RETROCACHE_STEAMGRIDDB_API_KEY", &cfg.SteamGridDB.APIKey)
+	setInt("RETROCACHE_STEAMGRIDDB_MAX_THREADS", &cfg.SteamGridDB.MaxThreads)
+	setInt("RETROCACHE_STEAMGRIDDB_MAX_RPM", &cfg.SteamGridDB.MaxRPM)
+	setBool("RETROCACHE_STEAMGRIDDB_ALLOW_NSFW", &cfg.SteamGridDB.AllowNSFW)
+	setBool("RETROCACHE_STEAMGRIDDB_ALLOW_HUMOR", &cfg.SteamGridDB.AllowHumor)
 
 	setInt("RETROCACHE_IMMUTABLE_CUTOFF_YEAR", &cfg.Freshness.ImmutableCutoffYear)
 	setBool("RETROCACHE_STALE_WHILE_REVALIDATE", &cfg.Freshness.StaleWhileRevalidate)
@@ -270,10 +390,47 @@ func normalize(cfg *Config) {
 	cfg.Server.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.Server.PublicBaseURL), "/")
 	cfg.ScreenScraper.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.ScreenScraper.BaseURL), "/")
 	cfg.ScreenScraper.MediaBaseURL = strings.TrimRight(strings.TrimSpace(cfg.ScreenScraper.MediaBaseURL), "/")
+	cfg.Hasheous.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.Hasheous.BaseURL), "/")
+	cfg.IGDB.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.IGDB.BaseURL), "/")
+	cfg.IGDB.AuthURL = strings.TrimRight(strings.TrimSpace(cfg.IGDB.AuthURL), "/")
+	cfg.IGDB.ImageBaseURL = strings.TrimRight(strings.TrimSpace(cfg.IGDB.ImageBaseURL), "/")
+	cfg.IGDB.ClientID = strings.TrimSpace(cfg.IGDB.ClientID)
+	cfg.IGDB.ClientSecret = strings.TrimSpace(cfg.IGDB.ClientSecret)
+	cfg.SteamGridDB.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.SteamGridDB.BaseURL), "/")
+	cfg.SteamGridDB.APIKey = strings.TrimSpace(cfg.SteamGridDB.APIKey)
+
 	cfg.Server.LogFormat = strings.ToLower(strings.TrimSpace(cfg.Server.LogFormat))
 	cfg.Server.LogLevel = strings.ToLower(strings.TrimSpace(cfg.Server.LogLevel))
 	cfg.ScreenScraper.CredentialMode = strings.ToLower(strings.TrimSpace(cfg.ScreenScraper.CredentialMode))
 	cfg.ScreenScraper.SynthesizeMode = strings.ToLower(strings.TrimSpace(cfg.ScreenScraper.SynthesizeMode))
+
+	if len(cfg.Providers.Order) == 0 {
+		cfg.Providers.Order = Default().Providers.Order
+	} else {
+		cleaned := make([]string, 0, len(cfg.Providers.Order))
+		seen := make(map[string]struct{}, len(cfg.Providers.Order))
+		for _, p := range cfg.Providers.Order {
+			p = strings.ToLower(strings.TrimSpace(p))
+			if p == "" {
+				continue
+			}
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			cleaned = append(cleaned, p)
+		}
+		if len(cleaned) == 0 {
+			cfg.Providers.Order = Default().Providers.Order
+		} else {
+			cfg.Providers.Order = cleaned
+		}
+	}
+
+	// Clamp IGDB max_threads <= 2 so Scheduler burst (= maxThreads*2) never exceeds IGDB's 4 req/s cap.
+	if cfg.IGDB.MaxThreads > 2 {
+		cfg.IGDB.MaxThreads = 2
+	}
 
 	if cfg.Storage.MediaPolicies == nil {
 		cfg.Storage.MediaPolicies = Default().Storage.MediaPolicies
@@ -319,12 +476,68 @@ func (c *Config) Validate() error {
 	if c.ScreenScraper.DailyQuotaReservePct < 0 || c.ScreenScraper.DailyQuotaReservePct > 100 {
 		return fmt.Errorf("screenscraper.daily_quota_reserve_pct must be between 0 and 100")
 	}
+	if c.Hasheous.MaxThreads < 1 || c.Hasheous.MaxRPM < 1 {
+		return fmt.Errorf("hasheous.max_threads and hasheous.max_rpm must be >= 1")
+	}
+	if c.IGDB.MaxThreads < 1 || c.IGDB.MaxRPM < 1 {
+		return fmt.Errorf("igdb.max_threads and igdb.max_rpm must be >= 1")
+	}
+	if c.SteamGridDB.MaxThreads < 1 || c.SteamGridDB.MaxRPM < 1 {
+		return fmt.Errorf("steamgriddb.max_threads and steamgriddb.max_rpm must be >= 1")
+	}
 	return nil
 }
 
 // HasServerScreenScraperCreds reports whether server-side developer credentials are configured.
 func (c *Config) HasServerScreenScraperCreds() bool {
 	return c.ScreenScraper.DevID != "" && c.ScreenScraper.DevPassword != ""
+}
+
+// IsHasheousEnabled reports whether the keyless Hasheous provider is enabled.
+func (c *Config) IsHasheousEnabled() bool {
+	return c.Hasheous.Enabled && c.Hasheous.BaseURL != ""
+}
+
+// HasIGDBCreds reports whether Twitch OAuth2 credentials for IGDB are configured.
+func (c *Config) HasIGDBCreds() bool {
+	return c.IGDB.ClientID != "" && c.IGDB.ClientSecret != ""
+}
+
+// IsIGDBEnabled reports whether the IGDB provider is enabled and has credentials configured.
+func (c *Config) IsIGDBEnabled() bool {
+	if !c.HasIGDBCreds() {
+		return false
+	}
+	if c.IGDB.Enabled != nil {
+		return *c.IGDB.Enabled
+	}
+	return true
+}
+
+// HasSteamGridDBCreds reports whether a SteamGridDB API key is configured.
+func (c *Config) HasSteamGridDBCreds() bool {
+	return c.SteamGridDB.APIKey != ""
+}
+
+// IsSteamGridDBEnabled reports whether the SteamGridDB provider is enabled and has an API key configured.
+func (c *Config) IsSteamGridDBEnabled() bool {
+	if !c.HasSteamGridDBCreds() {
+		return false
+	}
+	if c.SteamGridDB.Enabled != nil {
+		return *c.SteamGridDB.Enabled
+	}
+	return true
+}
+
+// ProviderOrder returns a copy of the configured multi-provider resolution order.
+func (c *Config) ProviderOrder() []string {
+	if len(c.Providers.Order) == 0 {
+		return Default().Providers.Order
+	}
+	out := make([]string, len(c.Providers.Order))
+	copy(out, c.Providers.Order)
+	return out
 }
 
 // MediaPolicy returns the configured policy for a media category ("image", "video", "manual").

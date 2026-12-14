@@ -1,0 +1,40 @@
+services:
+  retrocache:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: retrocache:latest
+    container_name: retrocache
+    restart: unless-stopped
+    stop_grace_period: 25s
+    ports:
+      - "8080:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      RETROCACHE_LISTEN_ADDR: ":8080"
+      RETROCACHE_DB_PATH: "/data/retrocache.db"
+      RETROCACHE_MEDIA_DIR: "/media"
+      RETROCACHE_LOG_FORMAT: "json"
+      # Optional: mount a custom config.yaml readable by UID 65532 (chmod 0644) and set:
+      # RETROCACHE_CONFIG: "/config/config.yaml"
+    volumes:
+      # Named volumes work out of the box with distroless nonroot (UID/GID 65532).
+      # To use host bind mounts instead, create and chown the directories first:
+      #   mkdir -p ./data ./media && sudo chown -R 65532:65532 ./data ./media
+      - retrocache_data:/data
+      - retrocache_media:/media
+      # - ./config.yaml:/config/config.yaml:ro
+    tmpfs:
+      # Required for SQLite temp files and snapshot export/import staging under read_only: true.
+      - /tmp:size=512m,mode=1777,noexec,nosuid
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  retrocache_data:
+  retrocache_media:

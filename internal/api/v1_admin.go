@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ianperez/retrocache/internal/prewarm"
+	"github.com/ianperez/retrocache/internal/provider"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
 )
@@ -21,9 +22,10 @@ type healthResponse struct {
 }
 
 type statsResponse struct {
-	Storage *storage.StorageStats  `json:"storage"`
-	Quota   upstream.QuotaSnapshot `json:"quota"`
-	Prewarm *prewarm.TrickleStatus `json:"prewarm,omitempty"`
+	Storage   *storage.StorageStats              `json:"storage"`
+	Quota     upstream.QuotaSnapshot             `json:"quota"`
+	Providers map[string]provider.ProviderStatus `json:"providers,omitempty"`
+	Prewarm   *prewarm.TrickleStatus             `json:"prewarm,omitempty"`
 }
 
 type sweepResponse struct {
@@ -56,6 +58,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	resp := statsResponse{
 		Storage: st,
 		Quota:   s.quota.Snapshot(),
+	}
+	if s.agg != nil {
+		resp.Providers = s.agg.ProviderStats()
 	}
 	if s.trickle != nil {
 		ts := s.trickle.Status()

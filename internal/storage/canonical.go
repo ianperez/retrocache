@@ -71,12 +71,16 @@ type UpsertGameInput struct {
 	SteamGridDBID     *int64
 	Source            string
 	FetchedAt         int64
+	FieldSources      map[string]string
+	ProviderFetchedAt map[string]int64
 	RomHashes         []RomHash
 }
 
 // LookupQuery specifies parameters for resolving a canonical game locally.
 type LookupQuery struct {
 	ScreenScraperID       int64
+	IGDBID                int64
+	SteamGridDBID         int64
 	SystemSlug            string
 	CRC32                 string
 	MD5                   string
@@ -140,9 +144,30 @@ var (
 		"esde":          80,
 		"launchbox":     70,
 		"steamgriddb":   60,
+		"hasheous":      45,
 		"libretro":      40,
 	}
 )
+
+// SourceRank returns the deterministic merge priority rank of a metadata/media provider.
+func SourceRank(source string) int {
+	return sourceRank(source)
+}
+
+// IsRestrictedProvider reports whether source is a third-party API provider whose cached data
+// should be excluded from redistributable snapshots by default.
+func IsRestrictedProvider(source string) bool {
+	return isRestrictedSource(source)
+}
+
+func isRestrictedSource(source string) bool {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "screenscraper", "igdb", "steamgriddb":
+		return true
+	default:
+		return false
+	}
+}
 
 func sourceRank(source string) int {
 	if r, ok := sourceRanks[strings.ToLower(source)]; ok {
@@ -333,6 +358,7 @@ func (s *Store) UpsertGame(ctx context.Context, in UpsertGameInput) (int64, erro
 	}
 
 	var gameID int64
+	targetSlug := in.SystemSlug
 	if existing == nil {
 		gameID, err = insertGameTx(ctx, tx, in, normTitle, now)
 		if err != nil {
@@ -340,12 +366,13 @@ func (s *Store) UpsertGame(ctx context.Context, in UpsertGameInput) (int64, erro
 		}
 	} else {
 		gameID = existing.ID
+		targetSlug = existing.SystemSlug
 		if err := mergeAndUpdateGameTx(ctx, tx, existing, in, normTitle, now); err != nil {
 			return 0, err
 		}
 	}
 
-	if err := insertRomHashesTx(ctx, tx, gameID, in.SystemSlug, in.Source, in.RomHashes); err != nil {
+	if err := insertRomHashesTx(ctx, tx, gameID, targetSlug, in.Source, in.RomHashes); err != nil {
 		return 0, err
 	}
 
@@ -356,7 +383,7 @@ func (s *Store) UpsertGame(ctx context.Context, in UpsertGameInput) (int64, erro
 }
 
 func findExistingGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle string) (*Game, error) {
-	// 1. External provider IDs.
+	// 1. External provider IDs (per-system for multi-platform IGDB & SteamGridDB IDs).
 	if in.ScreenScraperID != nil && *in.ScreenScraperID > 0 {
 		if g, err := getGameWhereTx(ctx, tx, `WHERE screenscraper_id = ?`, *in.ScreenScraperID); err != nil || g != nil {
 			return g, err
@@ -367,8 +394,13 @@ func findExistingGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, nor
 			return g, err
 		}
 	}
-	if in.IGDBID != nil && *in.IGDBID > 0 {
-		if g, err := getGameWhereTx(ctx, tx, `WHERE igdb_id = ?`, *in.IGDBID); err != nil || g != nil {
+	if in.IGDBID != nil && *in.IGDBID > 0 && in.SystemSlug != "" {
+		if g, err := getGameWhereTx(ctx, tx, `WHERE system_slug = ? AND igdb_id = ?`, in.SystemSlug, *in.IGDBID); err != nil || g != nil {
+			return g, err
+		}
+	}
+	if in.SteamGridDBID != nil && *in.SteamGridDBID > 0 && in.SystemSlug != "" {
+		if g, err := getGameWhereTx(ctx, tx, `WHERE system_slug = ? AND steamgriddb_id = ?`, in.SystemSlug, *in.SteamGridDBID); err != nil || g != nil {
 			return g, err
 		}
 	}
@@ -433,9 +465,20 @@ func insertGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle
 	altText := strings.Join(altTitles, "\n")
 
 	fieldSources := map[string]string{}
+	for k, v := range in.FieldSources {
+		if strings.TrimSpace(v) != "" {
+			fieldSources[k] = v
+		}
+	}
+	fieldSrc := func(name string) string {
+		if s := strings.TrimSpace(fieldSources[name]); s != "" {
+			return s
+		}
+		return in.Source
+	}
 	recordField := func(name, val string) {
 		if strings.TrimSpace(val) != "" {
-			fieldSources[name] = in.Source
+			fieldSources[name] = fieldSrc(name)
 		}
 	}
 	recordField("canonical_title", in.CanonicalTitle)
@@ -446,13 +489,38 @@ func insertGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle
 	recordField("players", in.Players)
 	recordField("region", in.Region)
 	if len(genres) > 0 {
-		fieldSources["genres"] = in.Source
+		fieldSources["genres"] = fieldSrc("genres")
 	}
 	if in.Rating != nil {
-		fieldSources["rating"] = in.Source
+		fieldSources["rating"] = fieldSrc("rating")
+	}
+	if len(altTitles) > 0 {
+		fieldSources["alt_titles"] = fieldSrc("alt_titles")
+	}
+	if in.ScreenScraperID != nil && *in.ScreenScraperID > 0 {
+		fieldSources["screenscraper_id"] = fieldSrc("screenscraper_id")
+	}
+	if in.LaunchBoxID != nil && *in.LaunchBoxID > 0 {
+		fieldSources["launchbox_id"] = fieldSrc("launchbox_id")
+	}
+	if in.IGDBID != nil && *in.IGDBID > 0 {
+		fieldSources["igdb_id"] = fieldSrc("igdb_id")
+	}
+	if in.SteamGridDBID != nil && *in.SteamGridDBID > 0 {
+		fieldSources["steamgriddb_id"] = fieldSrc("steamgriddb_id")
 	}
 	fsJSON, _ := json.Marshal(fieldSources)
-	pfJSON, _ := json.Marshal(map[string]int64{in.Source: in.FetchedAt})
+
+	provFetched := map[string]int64{}
+	for k, v := range in.ProviderFetchedAt {
+		if strings.TrimSpace(k) != "" && v > 0 {
+			provFetched[k] = v
+		}
+	}
+	if len(provFetched) == 0 && in.Source != "" {
+		provFetched[in.Source] = in.FetchedAt
+	}
+	pfJSON, _ := json.Marshal(provFetched)
 
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO games (
@@ -483,6 +551,15 @@ func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertG
 	}
 	inRank := sourceRank(in.Source)
 
+	inFieldSource := func(field string) string {
+		if in.FieldSources != nil {
+			if s := strings.TrimSpace(in.FieldSources[field]); s != "" {
+				return s
+			}
+		}
+		return in.Source
+	}
+
 	shouldReplace := func(field, currentVal, newVal string) bool {
 		trimmedNew := strings.TrimSpace(newVal)
 		trimmedCur := strings.TrimSpace(currentVal)
@@ -496,65 +573,140 @@ func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertG
 		if strings.EqualFold(trimmedCur, trimmedNew) {
 			return false
 		}
-		return inRank >= sourceRank(cur.FieldSources[field])
+		return sourceRank(inFieldSource(field)) >= sourceRank(cur.FieldSources[field])
 	}
 
 	if shouldReplace("canonical_title", cur.CanonicalTitle, in.CanonicalTitle) {
 		cur.CanonicalTitle = in.CanonicalTitle
-		cur.FieldSources["canonical_title"] = in.Source
+		cur.FieldSources["canonical_title"] = inFieldSource("canonical_title")
 	}
 	cur.NormalizedTitle = NormalizeTitle(cur.CanonicalTitle)
 	if shouldReplace("description", cur.Description, in.Description) {
 		cur.Description = in.Description
-		cur.FieldSources["description"] = in.Source
+		cur.FieldSources["description"] = inFieldSource("description")
 	}
 	if shouldReplace("release_date", cur.ReleaseDate, in.ReleaseDate) {
 		cur.ReleaseDate = in.ReleaseDate
-		cur.FieldSources["release_date"] = in.Source
+		cur.FieldSources["release_date"] = inFieldSource("release_date")
 	}
 	if shouldReplace("developer", cur.Developer, in.Developer) {
 		cur.Developer = in.Developer
-		cur.FieldSources["developer"] = in.Source
+		cur.FieldSources["developer"] = inFieldSource("developer")
 	}
 	if shouldReplace("publisher", cur.Publisher, in.Publisher) {
 		cur.Publisher = in.Publisher
-		cur.FieldSources["publisher"] = in.Source
+		cur.FieldSources["publisher"] = inFieldSource("publisher")
 	}
 	if shouldReplace("players", cur.Players, in.Players) {
 		cur.Players = in.Players
-		cur.FieldSources["players"] = in.Source
+		cur.FieldSources["players"] = inFieldSource("players")
 	}
 	if shouldReplace("region", cur.Region, in.Region) {
 		cur.Region = in.Region
-		cur.FieldSources["region"] = in.Source
+		cur.FieldSources["region"] = inFieldSource("region")
 	}
-	if len(in.Genres) > 0 && (len(cur.Genres) == 0 || inRank >= sourceRank(cur.FieldSources["genres"])) {
+	if len(in.Genres) > 0 && (len(cur.Genres) == 0 || sourceRank(inFieldSource("genres")) >= sourceRank(cur.FieldSources["genres"])) {
 		cur.Genres = dedupeStrings(in.Genres)
-		cur.FieldSources["genres"] = in.Source
+		cur.FieldSources["genres"] = inFieldSource("genres")
 	}
-	if in.Rating != nil && (cur.Rating == nil || inRank >= sourceRank(cur.FieldSources["rating"])) {
+	if in.Rating != nil && (cur.Rating == nil || sourceRank(inFieldSource("rating")) >= sourceRank(cur.FieldSources["rating"])) {
 		cur.Rating = in.Rating
-		cur.FieldSources["rating"] = in.Source
+		cur.FieldSources["rating"] = inFieldSource("rating")
 	}
 	if len(in.AltTitles) > 0 {
-		cur.AltTitles = dedupeStrings(append(cur.AltTitles, in.AltTitles...))
+		mergedAlts := dedupeStrings(append(cur.AltTitles, in.AltTitles...))
+		if len(mergedAlts) > len(cur.AltTitles) {
+			cur.AltTitles = mergedAlts
+			altSrc := inFieldSource("alt_titles")
+			// If new alt titles come from a restricted source (or alt_titles was unattributed),
+			// attribute alt_titles to the new source so safe snapshot exports never leak restricted titles.
+			if cur.FieldSources["alt_titles"] == "" || isRestrictedSource(altSrc) || sourceRank(altSrc) >= sourceRank(cur.FieldSources["alt_titles"]) {
+				cur.FieldSources["alt_titles"] = altSrc
+			}
+		}
 	}
-	if in.ScreenScraperID != nil && *in.ScreenScraperID > 0 {
-		cur.ScreenScraperID = in.ScreenScraperID
+
+	// Guard external ID assignments against UNIQUE constraint collisions with other rows on cur.SystemSlug.
+	assignGlobalID := func(col, field string, curPtr **int64, newPtr *int64) error {
+		if newPtr == nil || *newPtr <= 0 {
+			return nil
+		}
+		if *curPtr != nil && **curPtr == *newPtr {
+			if cur.FieldSources[field] == "" {
+				cur.FieldSources[field] = inFieldSource(field)
+			}
+			return nil
+		}
+		if *curPtr != nil && **curPtr > 0 && sourceRank(inFieldSource(field)) < sourceRank(cur.FieldSources[field]) {
+			return nil
+		}
+		var ownerID int64
+		err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT id FROM games WHERE %s = ? AND id != ? LIMIT 1`, col), *newPtr, cur.ID).Scan(&ownerID)
+		if err == nil {
+			// Another row already owns this unique ID; skip colliding secondary ID instead of failing the upsert.
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		v := *newPtr
+		*curPtr = &v
+		cur.FieldSources[field] = inFieldSource(field)
+		return nil
 	}
-	if in.LaunchBoxID != nil && *in.LaunchBoxID > 0 {
-		cur.LaunchBoxID = in.LaunchBoxID
+	assignPerSystemID := func(col, field string, curPtr **int64, newPtr *int64) error {
+		if newPtr == nil || *newPtr <= 0 {
+			return nil
+		}
+		if *curPtr != nil && **curPtr == *newPtr {
+			if cur.FieldSources[field] == "" {
+				cur.FieldSources[field] = inFieldSource(field)
+			}
+			return nil
+		}
+		if *curPtr != nil && **curPtr > 0 && sourceRank(inFieldSource(field)) < sourceRank(cur.FieldSources[field]) {
+			return nil
+		}
+		var ownerID int64
+		err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT id FROM games WHERE system_slug = ? AND %s = ? AND id != ? LIMIT 1`, col), cur.SystemSlug, *newPtr, cur.ID).Scan(&ownerID)
+		if err == nil {
+			// Another row on cur.SystemSlug already owns this ID; skip to avoid UNIQUE constraint failure.
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		v := *newPtr
+		*curPtr = &v
+		cur.FieldSources[field] = inFieldSource(field)
+		return nil
 	}
-	if in.IGDBID != nil && *in.IGDBID > 0 {
-		cur.IGDBID = in.IGDBID
+
+	if err := assignGlobalID("screenscraper_id", "screenscraper_id", &cur.ScreenScraperID, in.ScreenScraperID); err != nil {
+		return err
 	}
-	if in.SteamGridDBID != nil && *in.SteamGridDBID > 0 {
-		cur.SteamGridDBID = in.SteamGridDBID
+	if err := assignGlobalID("launchbox_id", "launchbox_id", &cur.LaunchBoxID, in.LaunchBoxID); err != nil {
+		return err
 	}
+	if err := assignPerSystemID("igdb_id", "igdb_id", &cur.IGDBID, in.IGDBID); err != nil {
+		return err
+	}
+	if err := assignPerSystemID("steamgriddb_id", "steamgriddb_id", &cur.SteamGridDBID, in.SteamGridDBID); err != nil {
+		return err
+	}
+
 	if inRank >= sourceRank(cur.SourcePriority) {
 		cur.SourcePriority = in.Source
 	}
-	cur.ProviderFetchedAt[in.Source] = in.FetchedAt
+	if len(in.ProviderFetchedAt) > 0 {
+		for prov, ts := range in.ProviderFetchedAt {
+			if strings.TrimSpace(prov) != "" && ts > cur.ProviderFetchedAt[prov] {
+				cur.ProviderFetchedAt[prov] = ts
+			}
+		}
+	} else if in.Source != "" {
+		cur.ProviderFetchedAt[in.Source] = in.FetchedAt
+	}
 
 	altJSON, _ := json.Marshal(cur.AltTitles)
 	altText := strings.Join(cur.AltTitles, "\n")
@@ -651,11 +803,43 @@ type sqlQueryer interface {
 func lookupGameQueryer(ctx context.Context, qer sqlQueryer, q LookupQuery) (*Game, error) {
 	sysSlug := strings.ToLower(strings.TrimSpace(q.SystemSlug))
 
-	// 1. Direct ScreenScraper game ID.
+	// 1. Direct provider game IDs (ScreenScraper globally unique; IGDB/SteamGridDB per-system or unique across DB).
 	if q.ScreenScraperID > 0 {
 		g, err := getGameWhereQ(ctx, qer, `WHERE screenscraper_id = ?`, q.ScreenScraperID)
 		if err != nil || g != nil {
 			return g, err
+		}
+	}
+	if q.IGDBID > 0 {
+		if sysSlug != "" {
+			g, err := getGameWhereQ(ctx, qer, `WHERE system_slug = ? AND igdb_id = ?`, sysSlug, q.IGDBID)
+			if err != nil || g != nil {
+				return g, err
+			}
+		} else {
+			gid, err := findUniqueGameID(ctx, qer, `SELECT id FROM games WHERE igdb_id = ? LIMIT 2`, q.IGDBID)
+			if err != nil {
+				return nil, err
+			}
+			if gid > 0 {
+				return getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+			}
+		}
+	}
+	if q.SteamGridDBID > 0 {
+		if sysSlug != "" {
+			g, err := getGameWhereQ(ctx, qer, `WHERE system_slug = ? AND steamgriddb_id = ?`, sysSlug, q.SteamGridDBID)
+			if err != nil || g != nil {
+				return g, err
+			}
+		} else {
+			gid, err := findUniqueGameID(ctx, qer, `SELECT id FROM games WHERE steamgriddb_id = ? LIMIT 2`, q.SteamGridDBID)
+			if err != nil {
+				return nil, err
+			}
+			if gid > 0 {
+				return getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+			}
 		}
 	}
 

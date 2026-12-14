@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -241,6 +242,17 @@ func (c *MediaCAS) FindGameMediaByType(ctx context.Context, gameID int64, mediaT
 	if len(candidates) == 0 {
 		return nil, nil
 	}
+	// Deterministic provider-priority ordering before region matching.
+	sort.Slice(candidates, func(i, j int) bool {
+		ri, rj := sourceRank(candidates[i].Provider), sourceRank(candidates[j].Provider)
+		if ri != rj {
+			return ri > rj
+		}
+		if candidates[i].FetchedAt != candidates[j].FetchedAt {
+			return candidates[i].FetchedAt > candidates[j].FetchedAt
+		}
+		return candidates[i].CacheKey < candidates[j].CacheKey
+	})
 	if len(preferredRegions) > 0 {
 		for _, pref := range preferredRegions {
 			for i := range candidates {

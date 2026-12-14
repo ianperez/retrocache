@@ -9,7 +9,11 @@ import (
 	"strings"
 )
 
-var sensitiveQueryParamRe = regexp.MustCompile(`(?i)([?&](?:devid|devpassword|devdebugpassword|ssid|sspassword|api_key|apikey|token|password)=)([^&\s"']+)`)
+var (
+	sensitiveQueryParamRe = regexp.MustCompile(`(?i)((?:[?&]|^|\s)(?:devid|devpassword|devdebugpassword|ssid|sspassword|api_key|apikey|client_secret|access_token|token|password)=)([^&\s"']+)`)
+	bearerTokenRe         = regexp.MustCompile(`(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]+)`)
+	jsonSecretFieldRe     = regexp.MustCompile(`(?i)("(?:access_token|client_secret|devpassword|devdebugpassword|sspassword|api_key|apikey|password)"\s*:\s*")([^"]+)(")`)
+)
 
 // New creates a structured slog.Logger configured for text (dev) or JSON (prod) output
 // with automatic redaction of sensitive attribute keys and query parameters.
@@ -56,29 +60,32 @@ func parseLevel(level string) slog.Level {
 
 func isSensitiveKey(key string) bool {
 	switch key {
-	case "devid", "devpassword", "devdebugpassword", "ssid", "sspassword", "password", "secret", "api_key", "apikey", "authorization", "token":
+	case "devid", "devpassword", "devdebugpassword", "ssid", "sspassword", "password", "secret", "api_key", "apikey", "authorization", "token", "client_secret", "access_token":
 		return true
 	}
-	return strings.Contains(key, "password") || strings.Contains(key, "secret")
+	return strings.Contains(key, "password") || strings.Contains(key, "secret") || strings.Contains(key, "token")
 }
 
-// RedactString masks sensitive query parameter values in URLs and free-form log strings.
+// RedactString masks sensitive query/form parameter values, Bearer tokens, and JSON secret fields.
 func RedactString(s string) string {
 	if s == "" {
 		return s
 	}
-	return sensitiveQueryParamRe.ReplaceAllString(s, `${1}[REDACTED]`)
+	out := sensitiveQueryParamRe.ReplaceAllString(s, `${1}[REDACTED]`)
+	out = bearerTokenRe.ReplaceAllString(out, `${1}[REDACTED]`)
+	out = jsonSecretFieldRe.ReplaceAllString(out, `${1}[REDACTED]${3}`)
+	return out
 }
 
-// RedactURL returns a safe-to-log representation of a URL with sensitive query values masked.
+// RedactURL returns a safe-to-log representation of a URL with sensitive query values masked case-insensitively.
 func RedactURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return RedactString(raw)
 	}
 	q := u.Query()
-	for _, k := range []string{"devid", "devpassword", "devdebugpassword", "ssid", "sspassword", "api_key", "token"} {
-		if q.Has(k) {
+	for k := range q {
+		if isSensitiveKey(strings.ToLower(k)) {
 			q.Set(k, "REDACTED")
 		}
 	}

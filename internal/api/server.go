@@ -14,6 +14,7 @@ import (
 	"github.com/ianperez/retrocache/internal/config"
 	"github.com/ianperez/retrocache/internal/logging"
 	"github.com/ianperez/retrocache/internal/prewarm"
+	"github.com/ianperez/retrocache/internal/provider"
 	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
@@ -27,6 +28,7 @@ type Server struct {
 	flusher *storage.HitFlusher
 	systems *config.SystemRegistry
 	ss      *screenscraper.Service
+	agg     *provider.Aggregator
 	quota   *upstream.QuotaGuard
 	trickle *prewarm.TrickleManager
 	logger  *slog.Logger
@@ -65,6 +67,11 @@ func NewServer(
 // SetTrickleManager attaches a TrickleManager for /v1/admin/prewarm and /v1/stats reporting.
 func (s *Server) SetTrickleManager(tm *prewarm.TrickleManager) {
 	s.trickle = tm
+}
+
+// SetAggregator attaches a multi-provider Aggregator for unified /v1/* metadata & media resolution.
+func (s *Server) SetAggregator(agg *provider.Aggregator) {
+	s.agg = agg
 }
 
 func (s *Server) registerRoutes() {

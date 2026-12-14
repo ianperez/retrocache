@@ -36,6 +36,12 @@ storage:
       max_file_bytes: 104857600   # 100 MiB
       eviction: "lru"
 
+providers:
+  # Resolution order for unified /v1/* metadata & media fetches on cache misses.
+  # When ScreenScraper is unconfigured or over daily quota, /v1/* automatically falls through
+  # to Hasheous (keyless hash -> external ID bridge) -> IGDB -> SteamGridDB.
+  order: ["screenscraper", "hasheous", "igdb", "steamgriddb"]
+
 screenscraper:
   devid: ""
   devpassword: ""
@@ -63,6 +69,40 @@ screenscraper:
   # Under prefer_prewarm, require cached media before short-circuiting online ScreenScraper lookups
   # so barebones DAT-only entries still fetch artwork when online.
   prefer_prewarm_require_media: true
+
+hasheous:
+  # Free, keyless ROM hash-to-ID resolver (hasheous.org or self-hosted).
+  # Only called on /v1/games/lookup?fetch=true misses or explicit `retrocache prewarm --provider hasheous`.
+  enabled: true
+  base_url: "https://hasheous.org"
+  max_threads: 2
+  max_rpm: 60
+  negative_cache_ttl: "24h"
+
+igdb:
+  # Twitch OAuth2 client_credentials (auto-enables when client_id & client_secret are set).
+  # Set enabled: false to explicitly disable even when credentials are present.
+  # enabled: true
+  base_url: "https://api.igdb.com/v4"
+  auth_url: "https://id.twitch.tv/oauth2/token"
+  image_base_url: "https://images.igdb.com/igdb/image/upload"
+  client_id: ""
+  client_secret: ""
+  max_threads: 2       # Clamped <= 2 so burst stays strictly under IGDB's 4 req/s cap
+  max_rpm: 180         # 3 req/s sustained
+  negative_cache_ttl: "24h"
+
+steamgriddb:
+  # Community artwork provider (grids -> covers, heroes -> fanart, logos -> marquees, icons -> icons).
+  # Auto-enables when api_key is set. Set enabled: false to explicitly disable.
+  # enabled: true
+  base_url: "https://www.steamgriddb.com/api/v2"
+  api_key: ""
+  max_threads: 2
+  max_rpm: 60
+  allow_nsfw: false
+  allow_humor: false
+  negative_cache_ttl: "24h"
 
 freshness:
   # Games released on or before this year (and not on mutable_systems) are treated as immutable.

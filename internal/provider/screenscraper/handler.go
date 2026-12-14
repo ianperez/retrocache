@@ -949,7 +949,7 @@ func (s *Service) LookupGameV1(
 		if game != nil {
 			fresh := storage.IsFresh(game.SystemSlug, game.ReleaseDate, game.UpdatedAt, now, s.cfg)
 			if fresh || !allowFetch || s.cfg.Freshness.StaleWhileRevalidate {
-				if !fresh && allowFetch && s.cfg.Freshness.StaleWhileRevalidate {
+				if !fresh && allowFetch && s.cfg.Freshness.StaleWhileRevalidate && s.cfg.HasServerScreenScraperCreds() {
 					vals := s.lookupQueryToSSValues(q)
 					ck := buildNormalizedCacheKey("screenscraper", "jeuInfos", vals, "json")
 					s.enqueueJeuInfosSWR(ck, vals, "json")
@@ -959,26 +959,213 @@ func (s *Service) LookupGameV1(
 		}
 	}
 
-	if !allowFetch {
+	if !allowFetch || !s.cfg.HasServerScreenScraperCreds() {
 		return nil, "MISS", nil
 	}
 
-	vals := s.lookupQueryToSSValues(q)
-	ck := buildNormalizedCacheKey("screenscraper", "jeuInfos", vals, "json")
-	raw, err := s.fetchAndCacheJeuInfos(ctx, ck, vals, "json", upstream.PriorityHigh)
+	game, _, err := s.FetchGameV1Upstream(ctx, q, forceRefresh, upstream.PriorityHigh)
 	if err != nil {
 		return nil, "MISS", err
 	}
+	return game, "MISS", nil
+}
+
+// FetchGameV1Upstream executes a ScreenScraper jeuInfos lookup for unified /v1/* callers,
+// checking credentials and non-expired negative 404 cache before consuming upstream quota.
+// Returns (game, negCacheHit, err).
+func (s *Service) FetchGameV1Upstream(
+	ctx context.Context,
+	q storage.LookupQuery,
+	forceRefresh bool,
+	prio upstream.Priority,
+) (*storage.Game, bool, error) {
+	if s == nil || !s.cfg.HasServerScreenScraperCreds() {
+		return nil, false, nil
+	}
+	vals := s.lookupQueryToSSValues(q)
+	if len(vals) == 0 {
+		return nil, false, nil
+	}
+	ck := buildNormalizedCacheKey("screenscraper", "jeuInfos", vals, "json")
+
+	// Respect non-expired negative 404 cache unless explicitly refreshing.
+	if !forceRefresh {
+		if raw, err := s.store.GetRawResponse(ctx, ck); err == nil && raw != nil && raw.StatusCode == http.StatusNotFound && !raw.IsExpired(s.nowFunc()) {
+			return nil, true, nil
+		}
+	}
+
+	raw, err := s.fetchAndCacheJeuInfos(ctx, ck, vals, "json", prio)
+	if err != nil {
+		return nil, false, err
+	}
 	if raw.StatusCode == http.StatusOK && raw.GameID != nil {
 		g, err := s.store.GetGameByID(ctx, *raw.GameID)
-		return g, "MISS", err
+		return g, false, err
 	}
-	// Fallback check in case canonical game matched by query after fetch.
 	if raw.StatusCode == http.StatusOK {
 		g, err := s.store.LookupGame(ctx, q)
-		return g, "MISS", err
+		return g, false, err
 	}
-	return nil, "MISS", nil
+	return nil, false, nil
+}
+
+// EnqueueV1SWR queues a stale-while-revalidate refresh for a mutable game when ScreenScraper creds exist.
+func (s *Service) EnqueueV1SWR(q storage.LookupQuery) {
+	if s == nil || !s.cfg.HasServerScreenScraperCreds() {
+		return
+	}
+	vals := s.lookupQueryToSSValues(q)
+	if len(vals) == 0 {
+		return
+	}
+	ck := buildNormalizedCacheKey("screenscraper", "jeuInfos", vals, "json")
+	s.enqueueJeuInfosSWR(ck, vals, "json")
+}
+
+// QuotaSnapshot returns ScreenScraper's current QuotaGuard snapshot.
+func (s *Service) QuotaSnapshot() upstream.QuotaSnapshot {
+	if s == nil || s.quota == nil {
+		return upstream.QuotaSnapshot{Provider: "screenscraper"}
+	}
+	return s.quota.Snapshot()
+}
+
+// FetchGameMedia downloads a media asset from ScreenScraper into MediaCAS without writing to an
+// http.ResponseWriter, allowing multi-provider fallback in provider.Aggregator.
+func (s *Service) FetchGameMedia(
+	ctx context.Context,
+	game *storage.Game,
+	rawMediaType string,
+	regionParam string,
+	forceBypass bool,
+	prio upstream.Priority,
+) (*storage.MediaAsset, error) {
+	if s == nil || !s.cfg.HasServerScreenScraperCreds() || game == nil || game.ScreenScraperID == nil || *game.ScreenScraperID <= 0 {
+		return nil, nil
+	}
+
+	ssMediaType := config.ResolveMediaType(rawMediaType)
+	ssSysID := s.resolveSSSystemID(game.SystemSlug)
+	endpointFile := "mediaJeu.php"
+	endpointName := "mediaJeu"
+	if strings.HasPrefix(strings.ToLower(ssMediaType), "video") {
+		endpointFile = "mediaVideoJeu.php"
+		endpointName = "mediaVideoJeu"
+	}
+
+	chosenRegion := strings.ToLower(strings.TrimSpace(regionParam))
+	if chosenRegion == "" && len(s.cfg.ScreenScraper.PreferredRegions) > 0 {
+		chosenRegion = s.cfg.ScreenScraper.PreferredRegions[0]
+	}
+	mediaParam := ssMediaType
+	if chosenRegion != "" && !strings.Contains(ssMediaType, "(") {
+		mediaParam = fmt.Sprintf("%s(%s)", ssMediaType, chosenRegion)
+	}
+
+	inQ := url.Values{}
+	if ssSysID > 0 {
+		inQ.Set("systemeid", strconv.Itoa(ssSysID))
+	}
+	jeuidStr := strconv.FormatInt(*game.ScreenScraperID, 10)
+	inQ.Set("jeuid", jeuidStr)
+	inQ.Set("media", mediaParam)
+
+	cacheKey := sha256Hex(strings.Join([]string{
+		"screenscraper", endpointName, inQ.Get("systemeid"), jeuidStr,
+		strings.ToLower(ssMediaType), strings.ToLower(chosenRegion), "", "", "",
+	}, "|"))
+
+	now := s.nowFunc()
+	if !forceBypass {
+		if existing, err := s.cas.LookupMediaAsset(ctx, cacheKey); err == nil && existing != nil {
+			if existing.StatusCode == http.StatusOK && existing.Blob != nil {
+				return existing, nil
+			}
+			if existing.StatusCode == http.StatusNotFound && !existing.IsExpired(now) {
+				return nil, nil
+			}
+		}
+	}
+
+	cat := storage.ClassifyMediaCategory(endpointName, ssMediaType, "", "image")
+	pol := s.cfg.MediaPolicy(cat)
+	if !pol.Enabled {
+		return nil, nil
+	}
+
+	outParams, _ := s.client.BuildAuthParams(inQ)
+	targetURL := fmt.Sprintf("%s/%s?%s", strings.TrimRight(s.cfg.ScreenScraper.BaseURL, "/"), endpointFile, outParams.Encode())
+
+	timeout := 60 * time.Second
+	if cat == "video" {
+		timeout = 2 * time.Minute
+	} else if cat == "manual" {
+		timeout = 90 * time.Second
+	}
+	gid := game.ID
+
+	val, err := s.scheduler.Do(ctx, "media:"+cacheKey, prio, timeout, func(workCtx context.Context) (any, error) {
+		resp, err := s.client.OpenMediaStream(workCtx, targetURL)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode == http.StatusNotFound {
+			exp := s.nowFunc().Add(s.cfg.ScreenScraper.NegativeCacheMediaTTL.Duration).Unix()
+			_ = s.cas.PutNegativeMediaAsset(workCtx, storage.MediaAsset{
+				CacheKey:       cacheKey,
+				GameID:         &gid,
+				Provider:       "screenscraper",
+				Endpoint:       endpointName,
+				ProviderGameID: jeuidStr,
+				MediaType:      ssMediaType,
+				Region:         chosenRegion,
+				StatusCode:     http.StatusNotFound,
+				FetchedAt:      s.nowFunc().Unix(),
+				ExpiresAt:      &exp,
+			})
+			return (*storage.MediaAsset)(nil), nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("screenscraper media returned HTTP %d", resp.StatusCode)
+		}
+
+		asset, commitErr := s.cas.CommitMediaFromReader(workCtx, resp.Body, resp.Header.Get("Content-Type"), pol.MaxFileBytes, cat, storage.MetaCommitInfo{
+			CacheKey:       cacheKey,
+			GameID:         &gid,
+			Provider:       "screenscraper",
+			Endpoint:       endpointName,
+			ProviderGameID: jeuidStr,
+			MediaType:      ssMediaType,
+			Region:         chosenRegion,
+		})
+		if commitErr != nil {
+			if errors.Is(commitErr, storage.ErrMediaNotFoundBody) {
+				exp := s.nowFunc().Add(s.cfg.ScreenScraper.NegativeCacheMediaTTL.Duration).Unix()
+				_ = s.cas.PutNegativeMediaAsset(workCtx, storage.MediaAsset{
+					CacheKey:       cacheKey,
+					GameID:         &gid,
+					Provider:       "screenscraper",
+					Endpoint:       endpointName,
+					ProviderGameID: jeuidStr,
+					MediaType:      ssMediaType,
+					Region:         chosenRegion,
+					StatusCode:     http.StatusNotFound,
+					FetchedAt:      s.nowFunc().Unix(),
+					ExpiresAt:      &exp,
+				})
+				return (*storage.MediaAsset)(nil), nil
+			}
+			return nil, commitErr
+		}
+		return asset, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return val.(*storage.MediaAsset), nil
 }
 
 // ServeGameMediaV1 serves cached media for /v1/games/{id}/media/{type}, resolving ES-DE aliases,
@@ -1087,6 +1274,9 @@ func (s *Service) PrewarmGameLowPriority(
 	if alreadySSEnriched {
 		res.GameHit = true
 	} else {
+		if !s.cfg.HasServerScreenScraperCreds() {
+			return res, fmt.Errorf("screenscraper server credentials (devid/devpassword) are required for screenscraper prewarm")
+		}
 		vals := s.lookupQueryToSSValues(q)
 		if game != nil && game.ScreenScraperID != nil && *game.ScreenScraperID > 0 {
 			vals.Set("gameid", strconv.FormatInt(*game.ScreenScraperID, 10))

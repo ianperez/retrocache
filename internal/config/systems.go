@@ -32,8 +32,15 @@ type SystemRegistry struct {
 	bySlug      map[string]SystemDefinition
 	byAlias     map[string]string
 	bySSID      map[int]string
+	byIGDB      map[int]string
 	byLibretro  map[string]string
 	byLaunchBox map[string]string
+}
+
+// Primary canonical slugs for IGDB platform IDs shared by multiple RetroCache systems.
+var primaryIGDBPlatformSlugs = map[int]string{
+	52: "arcade", // shared with naomi, atomiswave
+	13: "dos",    // shared with scummvm
 }
 
 // LoadEmbeddedSystems loads the curated built-in system taxonomy.
@@ -45,8 +52,9 @@ func LoadEmbeddedSystems() (*SystemRegistry, error) {
 	reg := &SystemRegistry{
 		all:         parsed.Systems,
 		bySlug:      make(map[string]SystemDefinition, len(parsed.Systems)),
-		byAlias:     make(map[string]string, len(parsed.Systems)*2),
+		byAlias:     make(map[string]string, len(parsed.Systems)*3),
 		bySSID:      make(map[int]string, len(parsed.Systems)),
+		byIGDB:      make(map[int]string, len(parsed.Systems)),
 		byLibretro:  make(map[string]string, len(parsed.Systems)),
 		byLaunchBox: make(map[string]string, len(parsed.Systems)),
 	}
@@ -58,6 +66,13 @@ func LoadEmbeddedSystems() (*SystemRegistry, error) {
 		if sys.ScreenScraperID > 0 {
 			reg.bySSID[sys.ScreenScraperID] = slug
 		}
+		if sys.IGDBPlatformID > 0 {
+			if primary, hasPrimary := primaryIGDBPlatformSlugs[sys.IGDBPlatformID]; hasPrimary {
+				reg.byIGDB[sys.IGDBPlatformID] = primary
+			} else if _, exists := reg.byIGDB[sys.IGDBPlatformID]; !exists {
+				reg.byIGDB[sys.IGDBPlatformID] = slug
+			}
+		}
 		for _, a := range sys.ESDEAliases {
 			reg.byAlias[strings.ToLower(strings.TrimSpace(a))] = slug
 		}
@@ -66,6 +81,16 @@ func LoadEmbeddedSystems() (*SystemRegistry, error) {
 		}
 		for _, lb := range sys.LaunchBoxPlatforms {
 			reg.byLaunchBox[strings.ToLower(strings.TrimSpace(lb))] = slug
+		}
+	}
+	// Second pass: index DisplayName without overwriting any explicit slug or ES-DE alias.
+	for _, sys := range parsed.Systems {
+		slug := strings.ToLower(strings.TrimSpace(sys.Slug))
+		disp := strings.ToLower(strings.TrimSpace(sys.DisplayName))
+		if disp != "" {
+			if _, exists := reg.byAlias[disp]; !exists {
+				reg.byAlias[disp] = slug
+			}
 		}
 	}
 	return reg, nil
@@ -102,6 +127,25 @@ func (r *SystemRegistry) ResolveScreenScraperID(ssid int) (string, bool) {
 	return slug, ok
 }
 
+// ResolveIGDBPlatformID maps an IGDB numeric platform ID to its primary canonical slug.
+func (r *SystemRegistry) ResolveIGDBPlatformID(igdbPlatformID int) (string, bool) {
+	slug, ok := r.byIGDB[igdbPlatformID]
+	return slug, ok
+}
+
+// IGDBPlatformID returns the IGDB platform ID for a canonical slug (or alias), if mapped.
+func (r *SystemRegistry) IGDBPlatformID(slugOrAlias string) (int, bool) {
+	slug, ok := r.ResolveSlug(slugOrAlias)
+	if !ok {
+		return 0, false
+	}
+	sys, ok := r.bySlug[slug]
+	if !ok || sys.IGDBPlatformID <= 0 {
+		return 0, false
+	}
+	return sys.IGDBPlatformID, true
+}
+
 // BySlug returns a SystemDefinition by canonical slug.
 func (r *SystemRegistry) BySlug(slug string) (SystemDefinition, bool) {
 	s, ok := r.bySlug[strings.ToLower(strings.TrimSpace(slug))]
@@ -112,14 +156,18 @@ func (r *SystemRegistry) BySlug(slug string) (SystemDefinition, bool) {
 var (
 	esdeToScreenScraper = map[string]string{
 		"covers":        "box-2D",
+		"grids":         "box-2D",
 		"3dboxes":       "box-3D",
 		"backcovers":    "box-2D-back",
 		"screenshots":   "ss",
 		"titlescreens":  "sstitle",
 		"marquees":      "wheel",
+		"logos":         "wheel",
 		"miximages":     "mixrbv2",
 		"physicalmedia": "support-2D",
 		"fanart":        "fanart",
+		"heroes":        "fanart",
+		"icons":         "icon",
 		"manuals":       "manuel",
 		"videos":        "video",
 	}
@@ -139,6 +187,7 @@ var (
 		"support-2D":       "physicalmedia",
 		"support-texture":  "physicalmedia",
 		"fanart":           "fanart",
+		"icon":             "icons",
 		"manuel":           "manuals",
 		"video":            "videos",
 		"video-normalized": "videos",

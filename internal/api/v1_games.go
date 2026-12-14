@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ianperez/retrocache/internal/config"
+	"github.com/ianperez/retrocache/internal/logging"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
 )
@@ -49,6 +50,8 @@ type batchLookupItem struct {
 	Filename        string `json:"filename"`
 	Size            int64  `json:"size"`
 	ScreenScraperID int64  `json:"screenscraper_id"`
+	IGDBID          int64  `json:"igdb_id"`
+	SteamGridDBID   int64  `json:"steamgriddb_id"`
 }
 
 type batchLookupResult struct {
@@ -84,16 +87,32 @@ func (s *Server) handleGameLookup(w http.ResponseWriter, r *http.Request) {
 	if ssID, err := strconv.ParseInt(firstNonEmpty(q.Get("screenscraper_id"), q.Get("jeuid")), 10, 64); err == nil && ssID > 0 {
 		lq.ScreenScraperID = ssID
 	}
+	if igdbID, err := strconv.ParseInt(q.Get("igdb_id"), 10, 64); err == nil && igdbID > 0 {
+		lq.IGDBID = igdbID
+	}
+	if sgdbID, err := strconv.ParseInt(q.Get("steamgriddb_id"), 10, 64); err == nil && sgdbID > 0 {
+		lq.SteamGridDBID = sgdbID
+	}
 
-	if lq.ScreenScraperID == 0 && lq.CRC32 == "" && lq.MD5 == "" && lq.SHA1 == "" && lq.RomFilename == "" {
-		writeAPIError(w, http.StatusBadRequest, "missing_query", "provide at least one of sha1, md5, crc32, filename, or screenscraper_id", 0)
+	if lq.ScreenScraperID == 0 && lq.IGDBID == 0 && lq.SteamGridDBID == 0 && lq.CRC32 == "" && lq.MD5 == "" && lq.SHA1 == "" && lq.RomFilename == "" {
+		writeAPIError(w, http.StatusBadRequest, "missing_query", "provide at least one of sha1, md5, crc32, filename, screenscraper_id, igdb_id, or steamgriddb_id", 0)
 		return
 	}
 
 	allowFetch := parseBoolDefault(q.Get("fetch"), false)
 	forceRefresh := parseBoolDefault(q.Get("refresh"), false) || strings.Contains(strings.ToLower(r.Header.Get("Cache-Control")), "no-cache")
+	providerOverride := splitCSVParam(q.Get("providers"))
 
-	game, cacheStatus, err := s.ss.LookupGameV1(r.Context(), lq, allowFetch, forceRefresh)
+	var (
+		game        *storage.Game
+		cacheStatus string
+		err         error
+	)
+	if s.agg != nil {
+		game, cacheStatus, err = s.agg.LookupGameV1(r.Context(), lq, allowFetch, forceRefresh, providerOverride)
+	} else {
+		game, cacheStatus, err = s.ss.LookupGameV1(r.Context(), lq, allowFetch, forceRefresh)
+	}
 	if err != nil {
 		if qErr, ok := upstream.IsQuotaCircuitOpen(err); ok {
 			writeAPIError(w, http.StatusServiceUnavailable, "quota_exceeded", qErr.Error(), max(1, int64(qErr.RetryAfter.Seconds())))
@@ -141,6 +160,8 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		queries[i] = storage.LookupQuery{
 			ScreenScraperID: item.ScreenScraperID,
+			IGDBID:          item.IGDBID,
+			SteamGridDBID:   item.SteamGridDBID,
 			SystemSlug:      slug,
 			CRC32:           item.CRC32,
 			MD5:             item.MD5,
@@ -181,7 +202,16 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 		// Cache miss: optionally fetch up to maxBatchInlineFetches items inline if req.Fetch is true.
 		if req.Fetch && inlineFetches < maxBatchInlineFetches {
 			inlineFetches++
-			fetched, status, ferr := s.ss.LookupGameV1(r.Context(), queries[i], true, false)
+			var (
+				fetched *storage.Game
+				status  string
+				ferr    error
+			)
+			if s.agg != nil {
+				fetched, status, ferr = s.agg.LookupGameV1(r.Context(), queries[i], true, false, nil)
+			} else {
+				fetched, status, ferr = s.ss.LookupGameV1(r.Context(), queries[i], true, false)
+			}
 			if ferr != nil {
 				code := "upstream_error"
 				var retry int64
@@ -191,7 +221,7 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 				}
 				results[i] = batchLookupResult{
 					Status: "error",
-					Error:  &APIErrorBody{Code: code, Message: ferr.Error(), RetryAfterSeconds: retry},
+					Error:  &APIErrorBody{Code: code, Message: logging.RedactString(ferr.Error()), RetryAfterSeconds: retry},
 				}
 				continue
 			}
@@ -312,12 +342,29 @@ func (s *Server) handleGetGameMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Default fetch=true when screenscraper_id is known so cold /v1/games/{id}/media/{type} calls work seamlessly.
+	// Default fetch=true whenever any enabled provider can supply this game's media type.
 	defaultFetch := game.ScreenScraperID != nil && *game.ScreenScraperID > 0
+	if s.agg != nil {
+		defaultFetch = s.agg.HasAnyMediaProvider(game, mediaType)
+	}
 	allowFetch := parseBoolDefault(r.URL.Query().Get("fetch"), defaultFetch)
 	region := r.URL.Query().Get("region")
 
+	if s.agg != nil {
+		s.agg.ServeGameMediaV1(w, r, game, mediaType, region, allowFetch)
+		return
+	}
 	s.ss.ServeGameMediaV1(w, r, game, mediaType, region, allowFetch)
+}
+
+func splitCSVParam(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (s *Server) buildGameDetail(r *http.Request, g *storage.Game) (*GameDetailResponse, error) {

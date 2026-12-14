@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -21,13 +23,17 @@ import (
 	"github.com/ianperez/retrocache/internal/config"
 	"github.com/ianperez/retrocache/internal/logging"
 	"github.com/ianperez/retrocache/internal/prewarm"
+	"github.com/ianperez/retrocache/internal/provider"
+	"github.com/ianperez/retrocache/internal/provider/hasheous"
+	"github.com/ianperez/retrocache/internal/provider/igdb"
 	"github.com/ianperez/retrocache/internal/provider/screenscraper"
+	"github.com/ianperez/retrocache/internal/provider/steamgriddb"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
 	"github.com/spf13/cobra"
 )
 
-const version = "0.1.0-dev"
+var version = "0.1.0-dev"
 
 func main() {
 	var configPath string
@@ -59,6 +65,15 @@ func main() {
 		Short: "Print RetroCache version",
 		Run: func(_ *cobra.Command, _ []string) {
 			fmt.Printf("retrocache %s\n", version)
+		},
+	}
+
+	healthcheckCmd := &cobra.Command{
+		Use:          "healthcheck",
+		Short:        "Probe the running RetroCache server's /v1/health endpoint (for Docker HEALTHCHECK)",
+		SilenceUsage: true,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return runHealthcheck(configPath)
 		},
 	}
 
@@ -154,32 +169,32 @@ func main() {
 	}
 
 	var (
-		snapOut       string
-		snapMetaOnly  bool
-		snapSources   string
-		snapMedia     string
-		snapIncludeSS bool
+		snapOut               string
+		snapMetaOnly          bool
+		snapSources           string
+		snapMedia             string
+		snapIncludeRestricted bool
 	)
 	snapshotExportCmd := &cobra.Command{
 		Use:   "export",
-		Short: "Export a portable .tar.zst snapshot (excludes ScreenScraper data by default)",
+		Short: "Export a portable .tar.zst snapshot (excludes restricted third-party API providers by default)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runSnapshotExport(cmd.Context(), configPath, prewarm.SnapshotExportOptions{
-				OutputPath:           snapOut,
-				RetroCacheVersion:    version,
-				MetadataOnly:         snapMetaOnly,
-				Sources:              splitCSV(snapSources),
-				MediaTypes:           splitCSV(snapMedia),
-				IncludeScreenScraper: snapIncludeSS,
-				WarningWriter:        os.Stderr,
+				OutputPath:        snapOut,
+				RetroCacheVersion: version,
+				MetadataOnly:      snapMetaOnly,
+				Sources:           splitCSV(snapSources),
+				MediaTypes:        splitCSV(snapMedia),
+				IncludeRestricted: snapIncludeRestricted,
+				WarningWriter:     os.Stderr,
 			})
 		},
 	}
 	snapshotExportCmd.Flags().StringVarP(&snapOut, "output", "o", "", "Output .tar.zst file path")
 	snapshotExportCmd.Flags().BoolVar(&snapMetaOnly, "metadata-only", false, "Export metadata database only (omit binary media blobs)")
-	snapshotExportCmd.Flags().StringVar(&snapSources, "sources", "", "Comma-separated source filter (e.g. libretro,launchbox,esde)")
+	snapshotExportCmd.Flags().StringVar(&snapSources, "sources", "", "Comma-separated source filter (e.g. libretro,launchbox,esde,hasheous)")
 	snapshotExportCmd.Flags().StringVar(&snapMedia, "media-types", "", "Comma-separated media types to include (e.g. box-2D,ss,wheel)")
-	snapshotExportCmd.Flags().BoolVar(&snapIncludeSS, "include-screenscraper", false, "Include ScreenScraper-sourced cache entries (personal backup only; NOT redistributable)")
+	snapshotExportCmd.Flags().BoolVar(&snapIncludeRestricted, "include-restricted", false, "Include restricted third-party API cache entries (screenscraper, igdb, steamgriddb; personal backup only, NOT redistributable)")
 	_ = snapshotExportCmd.MarkFlagRequired("output")
 
 	var snapIn string
@@ -199,18 +214,19 @@ func main() {
 
 	// --- prewarm trickle command ---
 	var (
-		pwRomsDir    string
-		pwDAT        string
-		pwMissingDB  bool
-		pwSystem     string
-		pwMedia      string
-		pwDaemon     bool
-		pwLimit      int
-		pwMaxHash    int64
+		pwRomsDir   string
+		pwDAT       string
+		pwMissingDB bool
+		pwProvider  string
+		pwSystem    string
+		pwMedia     string
+		pwDaemon    bool
+		pwLimit     int
+		pwMaxHash   int64
 	)
 	prewarmCmd := &cobra.Command{
 		Use:   "prewarm",
-		Short: "Quota-aware PriorityLow background trickle pre-warmer for ScreenScraper",
+		Short: "Quota-aware PriorityLow background trickle pre-warmer (ScreenScraper, Hasheous, or IGDB)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			mode := "missing_db"
 			targetPath := ""
@@ -226,6 +242,7 @@ func main() {
 			}
 			return runPrewarm(cmd.Context(), configPath, prewarm.TrickleRequest{
 				Mode:         mode,
+				Provider:     pwProvider,
 				Path:         targetPath,
 				SystemSlug:   pwSystem,
 				MediaTypes:   splitCSV(pwMedia),
@@ -237,21 +254,134 @@ func main() {
 	}
 	prewarmCmd.Flags().StringVar(&pwRomsDir, "roms-dir", "", "Walk ROM directory <roms>/<sys>/* to trickle pre-warm")
 	prewarmCmd.Flags().StringVar(&pwDAT, "dat", "", "Parse ClrMamePro/Logiqx XML .dat or .zip DAT file to trickle pre-warm")
-	prewarmCmd.Flags().BoolVar(&pwMissingDB, "missing-db", false, "Enrich canonical DB games not yet fetched from ScreenScraper")
+	prewarmCmd.Flags().BoolVar(&pwMissingDB, "missing-db", false, "Enrich canonical DB games not yet fetched from the target provider")
+	prewarmCmd.Flags().StringVar(&pwProvider, "provider", "screenscraper", "Target metadata provider: screenscraper, hasheous, or igdb")
 	prewarmCmd.Flags().StringVar(&pwSystem, "system", "", "Optional system slug filter")
 	prewarmCmd.Flags().StringVar(&pwMedia, "media", "", "Comma-separated media types to also fetch (e.g. box-2D,ss,wheel)")
 	prewarmCmd.Flags().BoolVar(&pwDaemon, "daemon", false, "Sleep until midnight CET/CEST quota reset and resume automatically")
 	prewarmCmd.Flags().IntVar(&pwLimit, "limit", 0, "Maximum number of games to process (0 = default)")
 	prewarmCmd.Flags().Int64Var(&pwMaxHash, "max-hash-bytes", prewarm.DefaultMaxHashBytes, "Skip full hashing for ROMs larger than N bytes")
 
-	rootCmd.AddCommand(serveCmd, statsCmd, importCmd, snapshotCmd, prewarmCmd, versionCmd)
+	rootCmd.AddCommand(serveCmd, statsCmd, importCmd, snapshotCmd, prewarmCmd, healthcheckCmd, versionCmd)
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
 	}
 }
 
+func resolveConfigPath(flagVal string) string {
+	if strings.TrimSpace(flagVal) != "" {
+		return flagVal
+	}
+	return strings.TrimSpace(os.Getenv("RETROCACHE_CONFIG"))
+}
+
+func buildProviders(
+	rootCtx context.Context,
+	cfg *config.Config,
+	store *storage.Store,
+	cas *storage.MediaCAS,
+	flusher *storage.HitFlusher,
+	systems *config.SystemRegistry,
+	logger *slog.Logger,
+) (*screenscraper.Service, *provider.Aggregator, *upstream.QuotaGuard, func()) {
+	var upstreamDNS string
+	if cfg.MITM.Enabled || cfg.MITM.UpstreamDNS != "" {
+		upstreamDNS = cfg.MITM.UpstreamDNS
+	}
+
+	var waitFns []func()
+
+	// 1. ScreenScraper
+	var ssScheduler *upstream.Scheduler
+	quota := upstream.NewQuotaGuard(
+		rootCtx,
+		"screenscraper",
+		store,
+		cfg.ScreenScraper.MaxThreads,
+		cfg.ScreenScraper.DailyQuotaReservePct,
+		func(newThreads int) {
+			if ssScheduler != nil {
+				ssScheduler.SetMaxThreads(newThreads)
+			}
+		},
+		logger,
+	)
+	ssScheduler = upstream.NewScheduler(rootCtx, cfg.ScreenScraper.MaxThreads, cfg.ScreenScraper.MaxRPM, quota, logger)
+	waitFns = append(waitFns, ssScheduler.Wait)
+
+	ssHTTP := upstream.NewHTTPClient(upstream.TransportOptions{
+		UpstreamDNS:    upstreamDNS,
+		AllowedDomains: upstream.AppendURLHost([]string{"screenscraper.fr"}, cfg.ScreenScraper.BaseURL),
+	})
+	ssClient := screenscraper.NewClient(cfg, ssHTTP, ssScheduler, quota, logger)
+	ssService := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, ssScheduler, quota, logger)
+
+	// 2. Hasheous (keyless)
+	var hashSvc *hasheous.Service
+	if cfg.IsHasheousEnabled() {
+		hashSched := upstream.NewScheduler(rootCtx, cfg.Hasheous.MaxThreads, cfg.Hasheous.MaxRPM, nil, logger)
+		waitFns = append(waitFns, hashSched.Wait)
+		hashHTTP := upstream.NewHTTPClient(upstream.TransportOptions{
+			UpstreamDNS:    upstreamDNS,
+			AllowedDomains: upstream.AppendURLHost([]string{"hasheous.org"}, cfg.Hasheous.BaseURL),
+		})
+		hashSvc = hasheous.NewService(cfg, store, systems, hashHTTP, hashSched, logger)
+	}
+
+	// 3. IGDB v4 (Twitch OAuth2)
+	var igdbSvc *igdb.Service
+	if cfg.IsIGDBEnabled() {
+		igdbSched := upstream.NewScheduler(rootCtx, cfg.IGDB.MaxThreads, cfg.IGDB.MaxRPM, nil, logger)
+		waitFns = append(waitFns, igdbSched.Wait)
+		igdbAllowed := upstream.AppendURLHost([]string{"igdb.com", "twitch.tv"}, cfg.IGDB.BaseURL)
+		igdbAllowed = upstream.AppendURLHost(igdbAllowed, cfg.IGDB.AuthURL)
+		igdbAllowed = upstream.AppendURLHost(igdbAllowed, cfg.IGDB.ImageBaseURL)
+
+		authHTTP := upstream.NewHTTPClient(upstream.TransportOptions{
+			UpstreamDNS:      upstreamDNS,
+			AllowedDomains:   igdbAllowed,
+			DisableRedirects: true,
+		})
+		apiHTTP := upstream.NewHTTPClient(upstream.TransportOptions{
+			UpstreamDNS:    upstreamDNS,
+			AllowedDomains: igdbAllowed,
+		})
+		mediaHTTP := upstream.NewHTTPClient(upstream.TransportOptions{
+			UpstreamDNS:    upstreamDNS,
+			AllowedDomains: igdbAllowed,
+		})
+		tm := igdb.NewTokenManager(cfg.IGDB.AuthURL, cfg.IGDB.ClientID, cfg.IGDB.ClientSecret, authHTTP)
+		igdbSvc = igdb.NewService(cfg, store, cas, systems, tm, apiHTTP, mediaHTTP, igdbAllowed, false, igdbSched, logger)
+	}
+
+	// 4. SteamGridDB v2 (artwork)
+	var sgdbSvc *steamgriddb.Service
+	if cfg.IsSteamGridDBEnabled() {
+		sgdbSched := upstream.NewScheduler(rootCtx, cfg.SteamGridDB.MaxThreads, cfg.SteamGridDB.MaxRPM, nil, logger)
+		waitFns = append(waitFns, sgdbSched.Wait)
+		sgdbAllowed := upstream.AppendURLHost([]string{"steamgriddb.com"}, cfg.SteamGridDB.BaseURL)
+		apiHTTP := upstream.NewHTTPClient(upstream.TransportOptions{
+			UpstreamDNS:    upstreamDNS,
+			AllowedDomains: sgdbAllowed,
+		})
+		mediaHTTP := upstream.NewHTTPClient(upstream.TransportOptions{
+			UpstreamDNS:    upstreamDNS,
+			AllowedDomains: sgdbAllowed,
+		})
+		sgdbSvc = steamgriddb.NewService(cfg, store, cas, apiHTTP, mediaHTTP, sgdbAllowed, false, sgdbSched, logger)
+	}
+
+	agg := provider.NewAggregator(cfg, store, cas, flusher, systems, ssService, hashSvc, igdbSvc, sgdbSvc, logger)
+	waitAll := func() {
+		for _, fn := range waitFns {
+			fn()
+		}
+	}
+	return ssService, agg, quota, waitAll
+}
+
 func runServe(configPath string) error {
-	cfg, err := config.Load(configPath)
+	cfg, err := config.Load(resolveConfigPath(configPath))
 	if err != nil {
 		return err
 	}
@@ -285,34 +415,12 @@ func runServe(configPath string) error {
 
 	flusher := storage.NewHitFlusher(store, logger)
 
-	var scheduler *upstream.Scheduler
-	quota := upstream.NewQuotaGuard(
-		rootCtx,
-		"screenscraper",
-		store,
-		cfg.ScreenScraper.MaxThreads,
-		cfg.ScreenScraper.DailyQuotaReservePct,
-		func(newThreads int) {
-			if scheduler != nil {
-				scheduler.SetMaxThreads(newThreads)
-			}
-		},
-		logger,
-	)
-	scheduler = upstream.NewScheduler(rootCtx, cfg.ScreenScraper.MaxThreads, cfg.ScreenScraper.MaxRPM, quota, logger)
-
-	var upstreamDNS string
-	if cfg.MITM.Enabled || cfg.MITM.UpstreamDNS != "" {
-		upstreamDNS = cfg.MITM.UpstreamDNS
-	}
-	httpClient := upstream.NewHTTPClient(upstream.TransportOptions{
-		UpstreamDNS: upstreamDNS,
-	})
-	ssClient := screenscraper.NewClient(cfg, httpClient, scheduler, quota, logger)
-	ssService := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, scheduler, quota, logger)
+	ssService, agg, quota, waitProviders := buildProviders(rootCtx, cfg, store, cas, flusher, systems, logger)
 	trickleMgr := prewarm.NewTrickleManager(rootCtx, store, systems, ssService, logger)
+	trickleMgr.SetAggregator(agg)
 
 	apiServer := api.NewServer(cfg, store, cas, flusher, systems, ssService, quota, logger)
+	apiServer.SetAggregator(agg)
 	apiServer.SetTrickleManager(trickleMgr)
 	httpSrv := apiServer.NewHTTPServer()
 
@@ -383,10 +491,10 @@ func runServe(configPath string) error {
 	// 2. Cancel background context (triggers final hit flush + stops SWR/sweeper/trickle)
 	cancelRoot()
 
-	// 3. Wait for all background workers (hit flusher, LRU sweeper, trickle job, SWR workers)
+	// 3. Wait for all background workers (hit flusher, LRU sweeper, trickle job, all provider schedulers)
 	trickleMgr.Wait()
 	bgWG.Wait()
-	scheduler.Wait()
+	waitProviders()
 
 	// 4. Close SQLite read pool, then write pool
 	if err := store.Close(); err != nil {
@@ -396,8 +504,47 @@ func runServe(configPath string) error {
 	return serveErr
 }
 
+func runHealthcheck(configPath string) error {
+	cfg, err := config.Load(resolveConfigPath(configPath))
+	if err != nil {
+		return err
+	}
+	probeURL, err := healthcheckURL(cfg.Server.ListenAddr)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	resp, err := client.Get(probeURL)
+	if err != nil {
+		return fmt.Errorf("healthcheck request failed: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func healthcheckURL(listenAddr string) (string, error) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil {
+		return "", fmt.Errorf("invalid server.listen_addr %q: %w", listenAddr, err)
+	}
+	switch strings.TrimSpace(host) {
+	case "", "0.0.0.0", "*":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/v1/health", nil
+}
+
 func runStats(configPath string) error {
-	cfg, err := config.Load(configPath)
+	cfg, err := config.Load(resolveConfigPath(configPath))
 	if err != nil {
 		return err
 	}
@@ -501,23 +648,14 @@ func runPrewarm(ctx context.Context, configPath string, req prewarm.TrickleReque
 	runCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 
 	flusher := storage.NewHitFlusher(store, logger)
-	var scheduler *upstream.Scheduler
-	quota := upstream.NewQuotaGuard(runCtx, "screenscraper", store, cfg.ScreenScraper.MaxThreads, cfg.ScreenScraper.DailyQuotaReservePct, func(n int) {
-		if scheduler != nil {
-			scheduler.SetMaxThreads(n)
-		}
-	}, logger)
-	scheduler = upstream.NewScheduler(runCtx, cfg.ScreenScraper.MaxThreads, cfg.ScreenScraper.MaxRPM, quota, logger)
+	ssService, agg, _, waitProviders := buildProviders(runCtx, cfg, store, cas, flusher, systems, logger)
 	defer func() {
 		stop()
-		scheduler.Wait()
+		waitProviders()
 	}()
 
-	httpClient := upstream.NewHTTPClient(upstream.TransportOptions{})
-	ssClient := screenscraper.NewClient(cfg, httpClient, scheduler, quota, logger)
-	ssService := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, scheduler, quota, logger)
-
 	mgr := prewarm.NewTrickleManager(runCtx, store, systems, ssService, logger)
+	mgr.SetAggregator(agg)
 	status, err := mgr.RunSync(runCtx, req)
 	if err != nil {
 		return err
@@ -526,7 +664,7 @@ func runPrewarm(ctx context.Context, configPath string, req prewarm.TrickleReque
 }
 
 func openCLIEnv(ctx context.Context, configPath string, withCAS bool) (*config.Config, *config.SystemRegistry, *storage.Store, *storage.MediaCAS, *slog.Logger, error) {
-	cfg, err := config.Load(configPath)
+	cfg, err := config.Load(resolveConfigPath(configPath))
 	if err != nil {
 		return nil, nil, nil, nil, nil, err
 	}

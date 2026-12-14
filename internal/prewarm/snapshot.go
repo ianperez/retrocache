@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -29,26 +30,34 @@ const (
 	ScreenScraperTermsURL = "https://www.screenscraper.fr/webapi2.php"
 	// ScreenScraperLicenseURL links to ScreenScraper's data license.
 	ScreenScraperLicenseURL = "https://creativecommons.org/licenses/by-nc-sa/4.0/"
+	// IGDBTermsURL links to the Twitch/IGDB Developer Agreement.
+	IGDBTermsURL = "https://www.twitch.tv/p/en/legal/developer-agreement/"
+	// SteamGridDBTermsURL links to SteamGridDB's terms of service.
+	SteamGridDBTermsURL = "https://www.steamgriddb.com/terms"
 )
 
-// ScreenScraperSnapshotWarning is emitted whenever a user explicitly exports ScreenScraper-sourced cache entries.
-const ScreenScraperSnapshotWarning = `WARNING: This snapshot includes metadata/media cached from ScreenScraper.fr.
+// RestrictedSnapshotWarning is emitted whenever a user explicitly exports restricted third-party
+// API provider data (ScreenScraper, IGDB, SteamGridDB) for personal backup.
+const RestrictedSnapshotWarning = `WARNING: This snapshot may include metadata/media cached from restricted third-party API providers (ScreenScraper.fr, IGDB, SteamGridDB).
 Keep this archive strictly for personal backup across your own devices — DO NOT publicly redistribute it.
-Review ScreenScraper's WebAPI rules (` + ScreenScraperTermsURL + `) and data license (` + ScreenScraperLicenseURL + `).`
+Review each provider's terms:
+  - ScreenScraper WebAPI: ` + ScreenScraperTermsURL + ` (` + ScreenScraperLicenseURL + `)
+  - IGDB / Twitch Developer Agreement: ` + IGDBTermsURL + `
+  - SteamGridDB Terms: ` + SteamGridDBTermsURL
 
 var snapshotBlobPathRe = regexp.MustCompile(`^blobs/([0-9a-f]{2})/([0-9a-f]{2})/([0-9a-f]{64})$`)
 
 // SnapshotManifest describes the contents and redistributability of a .tar.zst snapshot.
 type SnapshotManifest struct {
-	FormatVersion         int            `json:"format_version"`
-	RetroCacheVersion     string         `json:"retrocache_version"`
-	CreatedAt             string         `json:"created_at"`
-	MetadataOnly          bool           `json:"metadata_only"`
-	SourcesFilter         []string       `json:"sources_filter,omitempty"`
-	MediaTypesFilter      []string       `json:"media_types_filter,omitempty"`
-	ContainsScreenScraper bool           `json:"contains_screenscraper"`
-	Redistributable       bool           `json:"redistributable"`
-	Counts                SnapshotCounts `json:"counts"`
+	FormatVersion               int            `json:"format_version"`
+	RetroCacheVersion           string         `json:"retrocache_version"`
+	CreatedAt                   string         `json:"created_at"`
+	MetadataOnly                bool           `json:"metadata_only"`
+	SourcesFilter               []string       `json:"sources_filter,omitempty"`
+	MediaTypesFilter            []string       `json:"media_types_filter,omitempty"`
+	ContainsRestrictedProviders []string       `json:"contains_restricted_providers,omitempty"`
+	Redistributable             bool           `json:"redistributable"`
+	Counts                      SnapshotCounts `json:"counts"`
 }
 
 // SnapshotCounts records item counts included in a snapshot.
@@ -62,13 +71,13 @@ type SnapshotCounts struct {
 
 // SnapshotExportOptions configures snapshot export behavior.
 type SnapshotExportOptions struct {
-	OutputPath           string
-	RetroCacheVersion    string
-	MetadataOnly         bool
-	Sources              []string
-	MediaTypes           []string
-	IncludeScreenScraper bool
-	WarningWriter        io.Writer
+	OutputPath        string
+	RetroCacheVersion string
+	MetadataOnly      bool
+	Sources           []string
+	MediaTypes        []string
+	IncludeRestricted bool
+	WarningWriter     io.Writer
 }
 
 // SnapshotImportOptions configures snapshot import behavior and safety limits.
@@ -111,12 +120,12 @@ func ExportSnapshot(
 		opts.RetroCacheVersion = "0.1.0-dev"
 	}
 
-	if opts.IncludeScreenScraper {
+	if opts.IncludeRestricted {
 		w := opts.WarningWriter
 		if w == nil {
 			w = os.Stderr
 		}
-		_, _ = fmt.Fprintln(w, ScreenScraperSnapshotWarning)
+		_, _ = fmt.Fprintln(w, RestrictedSnapshotWarning)
 	}
 
 	if flusher != nil {
@@ -137,21 +146,21 @@ func ExportSnapshot(
 		return nil, fmt.Errorf("vacuum into export db: %w", err)
 	}
 
-	blobList, counts, err := scrubExportDB(ctx, exportDBPath, opts)
+	blobList, counts, restrictedPresent, err := scrubExportDB(ctx, exportDBPath, opts)
 	if err != nil {
 		return nil, fmt.Errorf("scrub export db: %w", err)
 	}
 
 	manifest := SnapshotManifest{
-		FormatVersion:         SnapshotFormatVersion,
-		RetroCacheVersion:     opts.RetroCacheVersion,
-		CreatedAt:             time.Now().UTC().Format(time.RFC3339),
-		MetadataOnly:          opts.MetadataOnly,
-		SourcesFilter:         opts.Sources,
-		MediaTypesFilter:      opts.MediaTypes,
-		ContainsScreenScraper: opts.IncludeScreenScraper,
-		Redistributable:       !opts.IncludeScreenScraper,
-		Counts:                counts,
+		FormatVersion:               SnapshotFormatVersion,
+		RetroCacheVersion:           opts.RetroCacheVersion,
+		CreatedAt:                   time.Now().UTC().Format(time.RFC3339),
+		MetadataOnly:                opts.MetadataOnly,
+		SourcesFilter:               opts.Sources,
+		MediaTypesFilter:            opts.MediaTypes,
+		ContainsRestrictedProviders: restrictedPresent,
+		Redistributable:             len(restrictedPresent) == 0,
+		Counts:                      counts,
 	}
 
 	outDir := filepath.Dir(opts.OutputPath)
@@ -245,32 +254,32 @@ func ExportSnapshot(
 	return &manifest, nil
 }
 
-func scrubExportDB(ctx context.Context, dbPath string, opts SnapshotExportOptions) ([]string, SnapshotCounts, error) {
+func scrubExportDB(ctx context.Context, dbPath string, opts SnapshotExportOptions) ([]string, SnapshotCounts, []string, error) {
 	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, SnapshotCounts{}, err
+		return nil, SnapshotCounts{}, nil, err
 	}
 	defer db.Close()
 
 	// Always remove personal quota/thread state.
 	if _, err := db.ExecContext(ctx, `DELETE FROM provider_state`); err != nil {
-		return nil, SnapshotCounts{}, err
+		return nil, SnapshotCounts{}, nil, err
 	}
 
-	// Safe-by-default ScreenScraper exclusion (rows + merged fields via field_sources_json).
-	if !opts.IncludeScreenScraper {
-		if _, err := db.ExecContext(ctx, `DELETE FROM provider_responses WHERE provider = 'screenscraper'`); err != nil {
-			return nil, SnapshotCounts{}, err
+	// Safe-by-default restricted third-party API exclusion (screenscraper, igdb, steamgriddb).
+	if !opts.IncludeRestricted {
+		if _, err := db.ExecContext(ctx, `DELETE FROM provider_responses WHERE provider IN ('screenscraper', 'igdb', 'steamgriddb')`); err != nil {
+			return nil, SnapshotCounts{}, nil, err
 		}
-		if _, err := db.ExecContext(ctx, `DELETE FROM media_assets WHERE provider = 'screenscraper'`); err != nil {
-			return nil, SnapshotCounts{}, err
+		if _, err := db.ExecContext(ctx, `DELETE FROM media_assets WHERE provider IN ('screenscraper', 'igdb', 'steamgriddb')`); err != nil {
+			return nil, SnapshotCounts{}, nil, err
 		}
-		if _, err := db.ExecContext(ctx, `DELETE FROM rom_hashes WHERE source = 'screenscraper'`); err != nil {
-			return nil, SnapshotCounts{}, err
+		if _, err := db.ExecContext(ctx, `DELETE FROM rom_hashes WHERE source IN ('screenscraper', 'igdb', 'steamgriddb')`); err != nil {
+			return nil, SnapshotCounts{}, nil, err
 		}
-		if err := scrubScreenScraperFieldsFromGames(ctx, db); err != nil {
-			return nil, SnapshotCounts{}, err
+		if err := scrubRestrictedFieldsFromGames(ctx, db); err != nil {
+			return nil, SnapshotCounts{}, nil, err
 		}
 	}
 
@@ -285,7 +294,7 @@ func scrubExportDB(ctx context.Context, dbPath string, opts SnapshotExportOption
 		}
 		if len(allowed) > 0 {
 			if err := filterExportBySources(ctx, db, allowed); err != nil {
-				return nil, SnapshotCounts{}, err
+				return nil, SnapshotCounts{}, nil, err
 			}
 		}
 	}
@@ -301,7 +310,7 @@ func scrubExportDB(ctx context.Context, dbPath string, opts SnapshotExportOption
 		}
 		rows, err := db.QueryContext(ctx, `SELECT cache_key, media_type FROM media_assets`)
 		if err != nil {
-			return nil, SnapshotCounts{}, err
+			return nil, SnapshotCounts{}, nil, err
 		}
 		var toDelete []string
 		for rows.Next() {
@@ -320,10 +329,10 @@ func scrubExportDB(ctx context.Context, dbPath string, opts SnapshotExportOption
 
 	if opts.MetadataOnly {
 		if _, err := db.ExecContext(ctx, `DELETE FROM media_assets`); err != nil {
-			return nil, SnapshotCounts{}, err
+			return nil, SnapshotCounts{}, nil, err
 		}
 		if _, err := db.ExecContext(ctx, `DELETE FROM media_blobs`); err != nil {
-			return nil, SnapshotCounts{}, err
+			return nil, SnapshotCounts{}, nil, err
 		}
 	} else {
 		// Drop any media_blobs no longer referenced by media_assets.
@@ -331,16 +340,16 @@ func scrubExportDB(ctx context.Context, dbPath string, opts SnapshotExportOption
 			DELETE FROM media_blobs
 			WHERE sha256 NOT IN (SELECT DISTINCT blob_sha256 FROM media_assets WHERE blob_sha256 IS NOT NULL)
 		`); err != nil {
-			return nil, SnapshotCounts{}, err
+			return nil, SnapshotCounts{}, nil, err
 		}
 	}
 
-	// Rebuild FTS5 index and VACUUM to physically wipe deleted ScreenScraper bytes from free pages.
+	// Rebuild FTS5 index and VACUUM to physically wipe deleted restricted bytes from free pages.
 	if _, err := db.ExecContext(ctx, `INSERT INTO games_fts(games_fts) VALUES('rebuild')`); err != nil {
-		return nil, SnapshotCounts{}, err
+		return nil, SnapshotCounts{}, nil, err
 	}
 	if _, err := db.ExecContext(ctx, `VACUUM`); err != nil {
-		return nil, SnapshotCounts{}, err
+		return nil, SnapshotCounts{}, nil, err
 	}
 
 	var counts SnapshotCounts
@@ -350,11 +359,13 @@ func scrubExportDB(ctx context.Context, dbPath string, opts SnapshotExportOption
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_blobs`).Scan(&counts.MediaBlobs)
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(1) FROM provider_responses`).Scan(&counts.RawResponses)
 
+	restrictedPresent := detectRestrictedProviders(ctx, db)
+
 	var blobs []string
 	if !opts.MetadataOnly {
 		rows, err := db.QueryContext(ctx, `SELECT sha256 FROM media_blobs ORDER BY sha256 ASC`)
 		if err != nil {
-			return nil, counts, err
+			return nil, counts, restrictedPresent, err
 		}
 		for rows.Next() {
 			var sha string
@@ -365,20 +376,28 @@ func scrubExportDB(ctx context.Context, dbPath string, opts SnapshotExportOption
 		_ = rows.Close()
 	}
 
-	return blobs, counts, nil
+	return blobs, counts, restrictedPresent, nil
 }
 
-func scrubScreenScraperFieldsFromGames(ctx context.Context, db *sql.DB) error {
+func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 	rows, err := db.QueryContext(ctx, `
 		SELECT
-			id, canonical_title, description, COALESCE(release_date,''), COALESCE(developer,''),
-			COALESCE(publisher,''), genres_json, COALESCE(players,''), rating, COALESCE(region,''),
+			id, canonical_title, alt_titles_json, alt_titles_text, description,
+			COALESCE(release_date,''), COALESCE(developer,''), COALESCE(publisher,''),
+			genres_json, COALESCE(players,''), rating, COALESCE(region,''),
+			screenscraper_id, igdb_id, steamgriddb_id,
 			source_priority, field_sources_json, provider_fetched_at
 		FROM games
 		WHERE screenscraper_id IS NOT NULL
-		   OR source_priority = 'screenscraper'
+		   OR igdb_id IS NOT NULL
+		   OR steamgriddb_id IS NOT NULL
+		   OR source_priority IN ('screenscraper', 'igdb', 'steamgriddb')
 		   OR field_sources_json LIKE '%"screenscraper"%'
+		   OR field_sources_json LIKE '%"igdb"%'
+		   OR field_sources_json LIKE '%"steamgriddb"%'
 		   OR provider_fetched_at LIKE '%"screenscraper"%'
+		   OR provider_fetched_at LIKE '%"igdb"%'
+		   OR provider_fetched_at LIKE '%"steamgriddb"%'
 	`)
 	if err != nil {
 		return err
@@ -387,6 +406,8 @@ func scrubScreenScraperFieldsFromGames(ctx context.Context, db *sql.DB) error {
 	type gameRow struct {
 		id         int64
 		title      string
+		altJSON    string
+		altText    string
 		desc       string
 		relDate    string
 		dev        string
@@ -395,6 +416,9 @@ func scrubScreenScraperFieldsFromGames(ctx context.Context, db *sql.DB) error {
 		players    string
 		rating     sql.NullFloat64
 		region     string
+		ssID       sql.NullInt64
+		igdbID     sql.NullInt64
+		sgdbID     sql.NullInt64
 		srcPrio    string
 		fsJSON     string
 		pfJSON     string
@@ -403,8 +427,10 @@ func scrubScreenScraperFieldsFromGames(ctx context.Context, db *sql.DB) error {
 	for rows.Next() {
 		var r gameRow
 		if err := rows.Scan(
-			&r.id, &r.title, &r.desc, &r.relDate, &r.dev,
-			&r.pub, &r.genresJSON, &r.players, &r.rating, &r.region,
+			&r.id, &r.title, &r.altJSON, &r.altText, &r.desc,
+			&r.relDate, &r.dev, &r.pub,
+			&r.genresJSON, &r.players, &r.rating, &r.region,
+			&r.ssID, &r.igdbID, &r.sgdbID,
 			&r.srcPrio, &r.fsJSON, &r.pfJSON,
 		); err != nil {
 			_ = rows.Close()
@@ -425,32 +451,60 @@ func scrubScreenScraperFieldsFromGames(ctx context.Context, db *sql.DB) error {
 		_ = json.Unmarshal([]byte(r.fsJSON), &fs)
 		pf := map[string]int64{}
 		_ = json.Unmarshal([]byte(r.pfJSON), &pf)
-		delete(pf, "screenscraper")
+		for prov := range pf {
+			if storage.IsRestrictedProvider(prov) {
+				delete(pf, prov)
+			}
+		}
 
-		clearIfSS := func(field string, target *string) {
-			if strings.EqualFold(fs[field], "screenscraper") {
+		clearIfRestricted := func(field string, target *string) {
+			if storage.IsRestrictedProvider(fs[field]) {
 				*target = ""
 				delete(fs, field)
 			}
 		}
-		clearIfSS("canonical_title", &r.title)
-		clearIfSS("description", &r.desc)
-		clearIfSS("release_date", &r.relDate)
-		clearIfSS("developer", &r.dev)
-		clearIfSS("publisher", &r.pub)
-		clearIfSS("players", &r.players)
-		clearIfSS("region", &r.region)
-		if strings.EqualFold(fs["genres"], "screenscraper") {
+		clearIfRestricted("canonical_title", &r.title)
+		clearIfRestricted("description", &r.desc)
+		clearIfRestricted("release_date", &r.relDate)
+		clearIfRestricted("developer", &r.dev)
+		clearIfRestricted("publisher", &r.pub)
+		clearIfRestricted("players", &r.players)
+		clearIfRestricted("region", &r.region)
+		if storage.IsRestrictedProvider(fs["genres"]) {
 			r.genresJSON = "[]"
 			delete(fs, "genres")
 		}
-		if strings.EqualFold(fs["rating"], "screenscraper") {
+		if storage.IsRestrictedProvider(fs["rating"]) {
 			r.rating = sql.NullFloat64{}
 			delete(fs, "rating")
 		}
+		if storage.IsRestrictedProvider(fs["alt_titles"]) || (fs["alt_titles"] == "" && storage.IsRestrictedProvider(r.srcPrio)) {
+			r.altJSON = "[]"
+			r.altText = ""
+			delete(fs, "alt_titles")
+		}
 
-		// If canonical_title was overwritten by ScreenScraper on a game that still has non-SS sources,
-		// fall back to a non-SS ROM filename stem before deciding to delete the row.
+		// Clear external IDs ONLY when attributed to a restricted provider (defaulting legacy
+		// unattributed IDs to their restricted provider so Hasheous cross-references survive).
+		clearIDIfRestricted := func(field, defaultProv string, target *sql.NullInt64) {
+			if !target.Valid {
+				return
+			}
+			owner := fs[field]
+			if owner == "" {
+				owner = defaultProv
+			}
+			if storage.IsRestrictedProvider(owner) {
+				*target = sql.NullInt64{}
+				delete(fs, field)
+			}
+		}
+		clearIDIfRestricted("screenscraper_id", "screenscraper", &r.ssID)
+		clearIDIfRestricted("igdb_id", "igdb", &r.igdbID)
+		clearIDIfRestricted("steamgriddb_id", "steamgriddb", &r.sgdbID)
+
+		// If canonical_title was overwritten by a restricted provider on a game with open sources,
+		// fall back to a remaining open ROM filename stem before deciding to delete the row.
 		if strings.TrimSpace(r.title) == "" && (len(fs) > 0 || len(pf) > 0) {
 			var fallbackName string
 			if err := tx.QueryRowContext(ctx, `
@@ -462,7 +516,7 @@ func scrubScreenScraperFieldsFromGames(ctx context.Context, db *sql.DB) error {
 			}
 		}
 
-		// Delete game if it has no non-ScreenScraper title remaining (or zero remaining non-SS sources).
+		// Delete game if it has no open title remaining (or zero remaining open sources).
 		if strings.TrimSpace(r.title) == "" || (len(fs) == 0 && len(pf) == 0) {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM games WHERE id = ?`, r.id); err != nil {
 				return err
@@ -470,30 +524,103 @@ func scrubScreenScraperFieldsFromGames(ctx context.Context, db *sql.DB) error {
 			continue
 		}
 
-		if strings.EqualFold(r.srcPrio, "screenscraper") {
-			r.srcPrio = firstNonSSSource(fs, pf)
+		if storage.IsRestrictedProvider(r.srcPrio) {
+			r.srcPrio = highestRankOpenSource(fs, pf)
 		}
 		newFS, _ := json.Marshal(fs)
 		newPF, _ := json.Marshal(pf)
 
-		var ratingVal any
+		var ratingVal, ssVal, igdbVal, sgdbVal any
 		if r.rating.Valid {
 			ratingVal = r.rating.Float64
 		}
+		if r.ssID.Valid {
+			ssVal = r.ssID.Int64
+		}
+		if r.igdbID.Valid {
+			igdbVal = r.igdbID.Int64
+		}
+		if r.sgdbID.Valid {
+			sgdbVal = r.sgdbID.Int64
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE games SET
-				canonical_title = ?, normalized_title = ?, description = ?, release_date = ?,
-				developer = ?, publisher = ?, genres_json = ?, players = ?, rating = ?, region = ?,
-				screenscraper_id = NULL, source_priority = ?, field_sources_json = ?, provider_fetched_at = ?
+				canonical_title = ?, normalized_title = ?, alt_titles_json = ?, alt_titles_text = ?,
+				description = ?, release_date = ?, developer = ?, publisher = ?,
+				genres_json = ?, players = ?, rating = ?, region = ?,
+				screenscraper_id = ?, igdb_id = ?, steamgriddb_id = ?,
+				source_priority = ?, field_sources_json = ?, provider_fetched_at = ?
 			WHERE id = ?
-		`, r.title, storage.NormalizeTitle(r.title), r.desc, nullEmpty(r.relDate),
-			nullEmpty(r.dev), nullEmpty(r.pub), r.genresJSON, nullEmpty(r.players), ratingVal, nullEmpty(r.region),
+		`, r.title, storage.NormalizeTitle(r.title), r.altJSON, r.altText,
+			r.desc, nullEmpty(r.relDate), nullEmpty(r.dev), nullEmpty(r.pub),
+			r.genresJSON, nullEmpty(r.players), ratingVal, nullEmpty(r.region),
+			ssVal, igdbVal, sgdbVal,
 			r.srcPrio, string(newFS), string(newPF), r.id); err != nil {
 			return err
 		}
 	}
 
 	return tx.Commit()
+}
+
+// detectRestrictedProviders inspects provenance columns in the finalized export DB to report
+// which restricted third-party API providers actually remain in the archive.
+func detectRestrictedProviders(ctx context.Context, db *sql.DB) []string {
+	found := map[string]struct{}{}
+	record := func(src string) {
+		s := strings.ToLower(strings.TrimSpace(src))
+		if storage.IsRestrictedProvider(s) {
+			found[s] = struct{}{}
+		}
+	}
+
+	scanDistinct := func(query string) {
+		rows, err := db.QueryContext(ctx, query)
+		if err != nil {
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err == nil {
+				record(s)
+			}
+		}
+	}
+
+	scanDistinct(`SELECT DISTINCT provider FROM provider_responses`)
+	scanDistinct(`SELECT DISTINCT provider FROM media_assets`)
+	scanDistinct(`SELECT DISTINCT source FROM rom_hashes`)
+	scanDistinct(`SELECT DISTINCT source_priority FROM games`)
+
+	if rows, err := db.QueryContext(ctx, `SELECT field_sources_json, provider_fetched_at FROM games`); err == nil {
+		for rows.Next() {
+			var fsRaw, pfRaw string
+			if err := rows.Scan(&fsRaw, &pfRaw); err == nil {
+				fs := map[string]string{}
+				_ = json.Unmarshal([]byte(fsRaw), &fs)
+				for _, v := range fs {
+					record(v)
+				}
+				pf := map[string]int64{}
+				_ = json.Unmarshal([]byte(pfRaw), &pf)
+				for k := range pf {
+					record(k)
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if len(found) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(found))
+	for p := range found {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func filterExportBySources(ctx context.Context, db *sql.DB, allowed map[string]bool) error {
@@ -727,13 +854,14 @@ func mergeSnapshotDB(
 	}
 	_ = hRows.Close()
 
-	// 3. Merge games via deterministic UpsertGame (keeping oldGameID -> newGameID mapping for media_assets).
+	// 3. Merge games via deterministic UpsertGame (preserving per-field provenance and provider_fetched_at).
 	gRows, err := srcDB.QueryContext(ctx, `
 		SELECT
 			id, system_slug, canonical_title, alt_titles_json, description,
 			COALESCE(release_date,''), COALESCE(developer,''), COALESCE(publisher,''),
 			genres_json, COALESCE(players,''), rating, COALESCE(region,''),
-			screenscraper_id, launchbox_id, igdb_id, steamgriddb_id, source_priority, updated_at
+			screenscraper_id, launchbox_id, igdb_id, steamgriddb_id, source_priority,
+			COALESCE(field_sources_json,'{}'), COALESCE(provider_fetched_at,'{}'), updated_at
 		FROM games
 	`)
 	if err != nil {
@@ -750,6 +878,8 @@ func mergeSnapshotDB(
 			oldID      int64
 			altJSON    string
 			genresJSON string
+			fsJSON     string
+			pfJSON     string
 			rating     sql.NullFloat64
 			ssID       sql.NullInt64
 			lbID       sql.NullInt64
@@ -761,13 +891,16 @@ func mergeSnapshotDB(
 			&oldID, &in.SystemSlug, &in.CanonicalTitle, &altJSON, &in.Description,
 			&in.ReleaseDate, &in.Developer, &in.Publisher,
 			&genresJSON, &in.Players, &rating, &in.Region,
-			&ssID, &lbID, &igdbID, &sgdbID, &in.Source, &in.FetchedAt,
+			&ssID, &lbID, &igdbID, &sgdbID, &in.Source,
+			&fsJSON, &pfJSON, &in.FetchedAt,
 		); err != nil {
 			_ = gRows.Close()
 			return err
 		}
 		_ = json.Unmarshal([]byte(altJSON), &in.AltTitles)
 		_ = json.Unmarshal([]byte(genresJSON), &in.Genres)
+		_ = json.Unmarshal([]byte(fsJSON), &in.FieldSources)
+		_ = json.Unmarshal([]byte(pfJSON), &in.ProviderFetchedAt)
 		if rating.Valid {
 			v := rating.Float64
 			in.Rating = &v
@@ -951,18 +1084,30 @@ func writeTarFile(tw *tar.Writer, tarName, diskPath string) error {
 	return err
 }
 
-func firstNonSSSource(fs map[string]string, pf map[string]int64) string {
-	for _, src := range fs {
-		if !strings.EqualFold(src, "screenscraper") && src != "" {
-			return src
+func highestRankOpenSource(fs map[string]string, pf map[string]int64) string {
+	best := ""
+	bestRank := -1
+	consider := func(src string) {
+		s := strings.ToLower(strings.TrimSpace(src))
+		if s == "" || storage.IsRestrictedProvider(s) {
+			return
 		}
+		r := storage.SourceRank(s)
+		if r > bestRank || (r == bestRank && (best == "" || s < best)) {
+			best = s
+			bestRank = r
+		}
+	}
+	for _, src := range fs {
+		consider(src)
 	}
 	for src := range pf {
-		if !strings.EqualFold(src, "screenscraper") && src != "" {
-			return src
-		}
+		consider(src)
 	}
-	return "unknown"
+	if best == "" {
+		return "unknown"
+	}
+	return best
 }
 
 func nullEmpty(s string) any {

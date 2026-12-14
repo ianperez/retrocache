@@ -76,6 +76,7 @@ func (s *Store) UpsertGamesBatch(ctx context.Context, inputs []UpsertGameInput) 
 		}
 
 		var gameID int64
+		targetSlug := in.SystemSlug
 		if existing == nil {
 			gameID, err = insertGameTx(ctx, tx, in, normTitle, now)
 			if err != nil {
@@ -84,6 +85,7 @@ func (s *Store) UpsertGamesBatch(ctx context.Context, inputs []UpsertGameInput) 
 			res.Inserted++
 		} else {
 			gameID = existing.ID
+			targetSlug = existing.SystemSlug
 			if err := mergeAndUpdateGameTx(ctx, tx, existing, in, normTitle, now); err != nil {
 				return res, err
 			}
@@ -91,7 +93,7 @@ func (s *Store) UpsertGamesBatch(ctx context.Context, inputs []UpsertGameInput) 
 		}
 
 		if len(in.RomHashes) > 0 {
-			if err := insertRomHashesTx(ctx, tx, gameID, in.SystemSlug, in.Source, in.RomHashes); err != nil {
+			if err := insertRomHashesTx(ctx, tx, gameID, targetSlug, in.Source, in.RomHashes); err != nil {
 				return res, err
 			}
 			res.HashesAdded += len(in.RomHashes)
@@ -139,9 +141,16 @@ func (s *Store) AppendAltTitlesByLaunchBoxID(ctx context.Context, alts map[int64
 		}
 		altJSON, _ := json.Marshal(merged)
 		altText := strings.Join(merged, "\n")
+		if g.FieldSources == nil {
+			g.FieldSources = map[string]string{}
+		}
+		if g.FieldSources["alt_titles"] == "" {
+			g.FieldSources["alt_titles"] = "launchbox"
+		}
+		fsJSON, _ := json.Marshal(g.FieldSources)
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE games SET alt_titles_json = ?, alt_titles_text = ?, updated_at = ? WHERE id = ?
-		`, string(altJSON), altText, now, g.ID); err != nil {
+			UPDATE games SET alt_titles_json = ?, alt_titles_text = ?, field_sources_json = ?, updated_at = ? WHERE id = ?
+		`, string(altJSON), altText, string(fsJSON), now, g.ID); err != nil {
 			return updated, err
 		}
 		updated++
@@ -156,48 +165,56 @@ func (s *Store) AppendAltTitlesByLaunchBoxID(ctx context.Context, alts map[int64
 // ListGamesNeedingScreenScraper returns canonical games that have not yet been enriched
 // by ScreenScraper (for background trickle pre-warming).
 func (s *Store) ListGamesNeedingScreenScraper(ctx context.Context, systemSlug string, limit int) ([]Game, error) {
+	return s.ListGamesMissingProvider(ctx, "screenscraper", systemSlug, limit)
+}
+
+// ListGamesMissingProvider returns canonical games not yet fetched from the given allowlisted provider.
+// For "hasheous", restricts results to games having at least one ROM hash (crc32/md5/sha1) so
+// hashless metadata-only entries do not starve the batch limit.
+func (s *Store) ListGamesMissingProvider(ctx context.Context, provider, systemSlug string, limit int) ([]Game, error) {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	switch prov {
+	case "screenscraper", "hasheous", "igdb", "steamgriddb":
+	default:
+		return nil, fmt.Errorf("unsupported provider %q", provider)
+	}
 	if limit <= 0 {
 		limit = 500
 	}
 	sys := strings.ToLower(strings.TrimSpace(systemSlug))
+	likePattern := `%"` + prov + `"%`
 
 	var (
-		query string
-		args  []any
+		sb   strings.Builder
+		args []any
 	)
+	sb.WriteString(`
+		SELECT
+			g.id, g.system_slug, g.canonical_title, g.normalized_title,
+			g.alt_titles_json, g.description, COALESCE(g.release_date,''),
+			COALESCE(g.developer,''), COALESCE(g.publisher,''), g.genres_json,
+			COALESCE(g.players,''), g.rating, COALESCE(g.region,''),
+			g.screenscraper_id, g.launchbox_id, g.igdb_id, g.steamgriddb_id,
+			g.source_priority, g.field_sources_json, g.provider_fetched_at, g.updated_at
+		FROM games g
+		WHERE g.provider_fetched_at NOT LIKE ?
+	`)
+	args = append(args, likePattern)
 	if sys != "" {
-		query = `
-			SELECT
-				id, system_slug, canonical_title, normalized_title,
-				alt_titles_json, description, COALESCE(release_date,''),
-				COALESCE(developer,''), COALESCE(publisher,''), genres_json,
-				COALESCE(players,''), rating, COALESCE(region,''),
-				screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
-				source_priority, field_sources_json, provider_fetched_at, updated_at
-			FROM games
-			WHERE system_slug = ? AND provider_fetched_at NOT LIKE '%"screenscraper"%'
-			ORDER BY id ASC
-			LIMIT ?
-		`
-		args = []any{sys, limit}
-	} else {
-		query = `
-			SELECT
-				id, system_slug, canonical_title, normalized_title,
-				alt_titles_json, description, COALESCE(release_date,''),
-				COALESCE(developer,''), COALESCE(publisher,''), genres_json,
-				COALESCE(players,''), rating, COALESCE(region,''),
-				screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
-				source_priority, field_sources_json, provider_fetched_at, updated_at
-			FROM games
-			WHERE provider_fetched_at NOT LIKE '%"screenscraper"%'
-			ORDER BY id ASC
-			LIMIT ?
-		`
-		args = []any{limit}
+		sb.WriteString(` AND g.system_slug = ?`)
+		args = append(args, sys)
 	}
+	if prov == "hasheous" {
+		sb.WriteString(` AND EXISTS (
+			SELECT 1 FROM rom_hashes rh
+			WHERE rh.game_id = g.id
+			  AND (NULLIF(rh.sha1,'') IS NOT NULL OR NULLIF(rh.md5,'') IS NOT NULL OR NULLIF(rh.crc32,'') IS NOT NULL)
+		)`)
+	}
+	sb.WriteString(` ORDER BY g.id ASC LIMIT ?`)
+	args = append(args, limit)
 
-	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	rows, err := s.readDB.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
 		return nil, err
 	}

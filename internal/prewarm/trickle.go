@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ianperez/retrocache/internal/config"
+	"github.com/ianperez/retrocache/internal/provider"
 	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
@@ -24,7 +25,8 @@ var ErrTrickleAlreadyRunning = errors.New("a trickle pre-warm job is already run
 
 // TrickleRequest specifies what and how to trickle pre-warm.
 type TrickleRequest struct {
-	Mode         string   `json:"mode"` // "missing_db" | "roms_dir" | "dat"
+	Mode         string   `json:"mode"`               // "missing_db" | "roms_dir" | "dat"
+	Provider     string   `json:"provider,omitempty"` // "screenscraper" (default) | "hasheous" | "igdb"
 	Path         string   `json:"path,omitempty"`
 	SystemSlug   string   `json:"system,omitempty"`
 	MediaTypes   []string `json:"media_types,omitempty"`
@@ -38,6 +40,7 @@ type TrickleStatus struct {
 	JobID        string `json:"job_id,omitempty"`
 	State        string `json:"state"` // "idle" | "running" | "paused_quota" | "completed" | "canceled" | "failed"
 	Mode         string `json:"mode,omitempty"`
+	Provider     string `json:"provider,omitempty"`
 	Total        int    `json:"total"`
 	Processed    int    `json:"processed"`
 	Hits         int    `json:"hits"`
@@ -57,6 +60,7 @@ type TrickleManager struct {
 	store   *storage.Store
 	systems *config.SystemRegistry
 	ss      *screenscraper.Service
+	agg     *provider.Aggregator
 	logger  *slog.Logger
 
 	mu        sync.Mutex
@@ -86,6 +90,11 @@ func NewTrickleManager(
 	}
 }
 
+// SetAggregator attaches a multi-provider Aggregator to enable --provider hasheous|igdb prewarming.
+func (m *TrickleManager) SetAggregator(agg *provider.Aggregator) {
+	m.agg = agg
+}
+
 // Status returns a thread-safe snapshot of the current or most recent trickle job.
 func (m *TrickleManager) Status() TrickleStatus {
 	m.mu.Lock()
@@ -95,7 +104,7 @@ func (m *TrickleManager) Status() TrickleStatus {
 
 // Start launches an asynchronous background trickle job (for POST /v1/admin/prewarm).
 func (m *TrickleManager) Start(req TrickleRequest) (TrickleStatus, error) {
-	if err := validateTrickleRequest(&req); err != nil {
+	if err := m.validateTrickleRequest(&req); err != nil {
 		return TrickleStatus{}, err
 	}
 
@@ -112,6 +121,7 @@ func (m *TrickleManager) Start(req TrickleRequest) (TrickleStatus, error) {
 		JobID:     fmt.Sprintf("prewarm-%d", now),
 		State:     "running",
 		Mode:      req.Mode,
+		Provider:  req.Provider,
 		StartedAt: now,
 	}
 	snap := m.status
@@ -128,7 +138,7 @@ func (m *TrickleManager) Start(req TrickleRequest) (TrickleStatus, error) {
 
 // RunSync executes a trickle job synchronously (for CLI `retrocache prewarm`).
 func (m *TrickleManager) RunSync(ctx context.Context, req TrickleRequest) (TrickleStatus, error) {
-	if err := validateTrickleRequest(&req); err != nil {
+	if err := m.validateTrickleRequest(&req); err != nil {
 		return TrickleStatus{}, err
 	}
 	m.mu.Lock()
@@ -143,6 +153,7 @@ func (m *TrickleManager) RunSync(ctx context.Context, req TrickleRequest) (Trick
 		JobID:     fmt.Sprintf("prewarm-%d", now),
 		State:     "running",
 		Mode:      req.Mode,
+		Provider:  req.Provider,
 		StartedAt: now,
 	}
 	m.mu.Unlock()
@@ -187,7 +198,15 @@ func (m *TrickleManager) execute(ctx context.Context, req TrickleRequest) {
 			return
 		}
 
-		res, err := m.ss.PrewarmGameLowPriority(ctx, queries[i], req.MediaTypes)
+		var (
+			res screenscraper.PrewarmResult
+			err error
+		)
+		if m.agg != nil {
+			res, err = m.agg.PrewarmGameLowPriority(ctx, req.Provider, queries[i], req.MediaTypes)
+		} else {
+			res, err = m.ss.PrewarmGameLowPriority(ctx, queries[i], req.MediaTypes)
+		}
 		if err != nil {
 			if qErr, isQuota := upstream.IsQuotaCircuitOpen(err); isQuota {
 				if !req.Daemon {
@@ -266,7 +285,13 @@ func (m *TrickleManager) collectTargets(ctx context.Context, req TrickleRequest)
 		if limit <= 0 {
 			limit = 1000
 		}
-		games, err := m.store.ListGamesNeedingScreenScraper(ctx, req.SystemSlug, limit)
+		sysSlug := req.SystemSlug
+		if sysSlug != "" && m.systems != nil {
+			if resolved, ok := m.systems.ResolveSlug(sysSlug); ok {
+				sysSlug = resolved
+			}
+		}
+		games, err := m.store.ListGamesMissingProvider(ctx, req.Provider, sysSlug, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -277,12 +302,18 @@ func (m *TrickleManager) collectTargets(ctx context.Context, req TrickleRequest)
 			if g.ScreenScraperID != nil && *g.ScreenScraperID > 0 {
 				lq.ScreenScraperID = *g.ScreenScraperID
 			}
-			if len(hashes) > 0 {
-				lq.CRC32 = hashes[0].CRC32
-				lq.MD5 = hashes[0].MD5
-				lq.SHA1 = hashes[0].SHA1
-				lq.RomSize = hashes[0].RomSize
-				lq.RomFilename = hashes[0].RomFilename
+			if g.IGDBID != nil && *g.IGDBID > 0 {
+				lq.IGDBID = *g.IGDBID
+			}
+			if g.SteamGridDBID != nil && *g.SteamGridDBID > 0 {
+				lq.SteamGridDBID = *g.SteamGridDBID
+			}
+			if best, ok := selectBestRomHash(hashes); ok {
+				lq.CRC32 = best.CRC32
+				lq.MD5 = best.MD5
+				lq.SHA1 = best.SHA1
+				lq.RomSize = best.RomSize
+				lq.RomFilename = best.RomFilename
 			} else {
 				lq.RomFilename = g.CanonicalTitle
 			}
@@ -392,10 +423,58 @@ func (m *TrickleManager) collectTargets(ctx context.Context, req TrickleRequest)
 	}
 }
 
-func validateTrickleRequest(req *TrickleRequest) error {
+func selectBestRomHash(hashes []storage.RomHash) (storage.RomHash, bool) {
+	if len(hashes) == 0 {
+		return storage.RomHash{}, false
+	}
+	best := hashes[0]
+	bestScore := hashStrength(best)
+	for _, h := range hashes[1:] {
+		if sc := hashStrength(h); sc > bestScore {
+			best = h
+			bestScore = sc
+		}
+	}
+	return best, true
+}
+
+func hashStrength(h storage.RomHash) int {
+	score := 0
+	if h.SHA1 != "" {
+		score += 8
+	}
+	if h.MD5 != "" {
+		score += 4
+	}
+	if h.CRC32 != "" {
+		score += 2
+	}
+	if h.RomFilename != "" {
+		score += 1
+	}
+	return score
+}
+
+func (m *TrickleManager) validateTrickleRequest(req *TrickleRequest) error {
 	req.Mode = strings.ToLower(strings.TrimSpace(req.Mode))
 	if req.Mode == "" {
 		req.Mode = "missing_db"
+	}
+	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
+	if req.Provider == "" {
+		req.Provider = "screenscraper"
+	}
+	switch req.Provider {
+	case "screenscraper", "hasheous", "igdb":
+	default:
+		return fmt.Errorf("invalid prewarm provider %q (want screenscraper, hasheous, or igdb)", req.Provider)
+	}
+	if m.agg != nil {
+		if err := m.agg.IsProviderReady(req.Provider); err != nil {
+			return err
+		}
+	} else if req.Provider != "screenscraper" {
+		return fmt.Errorf("provider %q requires multi-provider aggregator", req.Provider)
 	}
 	switch req.Mode {
 	case "missing_db":

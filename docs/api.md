@@ -1,0 +1,254 @@
+# API Reference
+
+RetroCache exposes two HTTP surfaces on `server.listen_addr` (default `:8080`):
+1. The **Unified REST API (`/v1/*`)** for modern frontends (such as RetroShelf), scripts, and batch tools.
+2. The **ScreenScraper API v2 Reverse Proxy (`/api2/*` & `/medias/*`)** for ScreenScraper-compatible clients.
+
+- [Conventions, Headers & Auth](#conventions-headers--auth)
+- [Unified REST API (`/v1/*`)](#unified-rest-api-v1)
+  - [Health, Stats, Systems & CA](#health-stats-systems--ca)
+  - [Game Lookup (`GET /v1/games/lookup`)](#game-lookup-get-v1gameslookup)
+  - [Batch Lookup (`POST /v1/games/lookup/batch`)](#batch-lookup-post-v1gameslookupbatch)
+  - [Full-Text Search (`GET /v1/games/search`)](#full-text-search-get-v1gamessearch)
+  - [Game Detail & Media Streaming](#game-detail--media-streaming)
+  - [Media Type Aliases](#media-type-aliases)
+  - [Admin Endpoints (`/v1/admin/*`)](#admin-endpoints-v1admin)
+- [ScreenScraper API v2 Proxy (`/api2/*` & `/medias/*`)](#screenscraper-api-v2-proxy-api2--medias)
+
+---
+
+## Conventions, Headers & Auth
+
+### Error Envelope
+
+JSON API errors use a consistent envelope:
+
+```json
+{
+  "error": {
+    "code": "quota_exceeded",
+    "message": "screenscraper daily quota circuit breaker open",
+    "retry_after_seconds": 3600
+  }
+}
+```
+
+> [!NOTE]
+> On `GET /v1/games/{id}/media/{type}`, request-validation and unknown-game errors return the JSON envelope above, while downstream media-miss (`404`), quota (`503`), and upstream errors inside the media streaming handler return plain-text HTTP responses (`http.Error` / `http.NotFound`).
+
+### Cache & Diagnostic Headers
+
+| Header | Values | Meaning |
+|---|---|---|
+| `X-RetroCache` | `HIT` | Served directly from local SQLite / MediaCAS cache. |
+| `X-RetroCache` | `HIT-ALIAS` | Matched via canonical ROM hash alias or cross-format JSON↔XML conversion. |
+| `X-RetroCache` | `SYNTHETIC` | Synthesized on the fly from pre-warmed canonical metadata/media (`prefer_prewarm` or `on_quota_exceeded`). |
+| `X-RetroCache` | `NEGATIVE-HIT` | Served from local negative cache (`404` ROM/media not found). |
+| `X-RetroCache` | `MISS` | Fetched live from upstream provider(s) (or not found when `fetch=false`). |
+| `X-RetroCache` | `BYPASS` | Media streamed directly from upstream without caching (category `enabled: false` or file > `max_file_bytes`). |
+| `X-RetroCache-Refresh` | `COOLDOWN` | Emitted on `/api2/jeuInfos.php` when a `?refresh=true` request fell within `server.refresh_cooldown`. *(On `/v1/games/lookup`, cooldown silently clears `forceRefresh` without emitting this header.)* |
+
+### `ETag`, `Cache-Control` & Conditional Requests
+
+- **`/v1/systems`, `/v1/games/lookup`, `/v1/games/{id}`**: Emit a strong 128-bit SHA-256 `ETag` and `Cache-Control: public, max-age=60, must-revalidate`, honoring `If-None-Match` (including weak `W/"..."`, comma-separated lists, and `*`) with `304 Not Modified`.
+- **`/v1/games/{id}/media/{type}`**: Emits the full blob SHA-256 `ETag: "<sha256>"`, `Cache-Control: public, max-age=3600`, `If-None-Match` (`304`), and full HTTP `Range` (`206 Partial Content`) support.
+- **`/v1/ca.crt`**: Emits `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- **`/v1/health`, `/v1/stats`, `/v1/games/search`**: Do not emit `ETag` caching headers.
+
+### CORS & Admin Authentication
+
+- **CORS** (`server.cors_allowed_origins`): Emits `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, If-None-Match`, and `Access-Control-Expose-Headers: ETag, X-RetroCache, X-RetroCache-Refresh, Retry-After`.
+  *(Note: `DELETE` is not included in `Access-Control-Allow-Methods`, so browser-origin callers cannot directly invoke `DELETE /v1/admin/prewarm` cross-origin.)*
+- **Admin Authentication (`/v1/admin/*`)**: Supply `X-API-Key: <key>` or `Authorization: Bearer <key>` matching `server.api_key`.
+  - If `server.api_key` is empty, **all** `/v1/admin/*` endpoints (including read-only `GET` routes) return **`403 Forbidden`** (`admin_disabled`).
+  - If the header is missing or invalid, they return **`401 Unauthorized`** (`unauthorized`).
+
+---
+
+## Unified REST API (`/v1/*`)
+
+### Health, Stats, Systems & CA
+
+- **`GET /v1/health`** — Probes SQLite (`200 OK` with `{"status":"ok","database":"ok","timestamp":...}`, or `503 Service Unavailable` when degraded).
+- **`GET /v1/stats`** — Returns storage counts/sizes (`games_count`, `rom_hashes_count`, `media_blobs_count`, per-category bytes), ScreenScraper `quota` snapshot, per-provider `providers` status, active `prewarm` job status, and non-sensitive `mitm` status (never leaks filesystem paths or `upstream_dns`).
+- **`GET /v1/systems`** — Returns all registered canonical systems (81 built-in systems with ScreenScraper IDs, IGDB platform IDs, LaunchBox names, and Libretro aliases). Supports `ETag` / `304`.
+- **`GET /v1/ca.crt`** — Downloads the public MITM Root CA PEM (`application/x-pem-file`) when `mitm.enabled: true`. Returns **`404 Not Found`** when MITM is disabled.
+
+### Game Lookup (`GET /v1/games/lookup`)
+
+Looks up a single game in the canonical cache and optionally fetches missing metadata across `providers.order`.
+
+**Query Parameters:**
+
+| Parameter | Aliases | Default | Description |
+|---|---|---|---|
+| `system` | — | `""` | System slug or alias (e.g. `snes`, `Super Nintendo`, `4`). |
+| `sha1` | — | `""` | ROM SHA-1 hex digest. |
+| `md5` | — | `""` | ROM MD5 hex digest. |
+| `crc32` | `crc` | `""` | ROM CRC32 hex digest. |
+| `filename` | `romnom` | `""` | ROM filename (fallback only when no strong hash is supplied). |
+| `size` | `romtaille` | `0` | ROM file size in bytes. |
+| `screenscraper_id` | `jeuid` | `0` | Exact ScreenScraper game ID. |
+| `igdb_id` | — | `0` | Exact IGDB game ID. |
+| `steamgriddb_id` | — | `0` | Exact SteamGridDB game ID. |
+| `fetch` | — | `false` | Set `true` to query upstream providers on cache miss. |
+| `refresh` | — | `false` | Force upstream re-fetch (subject to `server.refresh_cooldown`). Also triggered by `Cache-Control: no-cache`. |
+| `providers` | — | `providers.order` | Comma-separated provider override (e.g. `hasheous,igdb`). |
+
+**Lookup Precedence & Ambiguity Guards:**
+1. Exact match precedence: `screenscraper_id` → `igdb_id` → `steamgriddb_id` → `sha1` → `md5` → `crc32` → `filename`.
+2. `igdb_id` and `steamgriddb_id` without `system` match only if unambiguous (unique across the DB).
+3. `filename` fallback runs only when no strong hash is provided, **requires `system`**, rejects generic names (`disc1.bin`, `eboot.pbp`, `game.iso`, etc.), and matches only if unique.
+
+> [!WARNING]
+> Passing `refresh=true` (or `Cache-Control: no-cache`) **without `fetch=true`** skips the local cache hit and returns `404 not_found`. Always pair `refresh=true` with `fetch=true` on `/v1/games/lookup`.
+
+**Example Request & Response:**
+
+```bash
+curl -s "http://localhost:8080/v1/games/lookup?system=snes&crc32=B19ED489&fetch=true"
+```
+
+```json
+{
+  "id": 1,
+  "system_slug": "snes",
+  "canonical_title": "Super Mario World",
+  "release_date": "1990-11-21",
+  "developer": "Nintendo",
+  "publisher": "Nintendo",
+  "genres": ["Platform", "Adventure"],
+  "rating": 0.9584,
+  "screenscraper_id": 2144,
+  "igdb_id": 1070,
+  "steamgriddb_id": 36886,
+  "launchbox_id": 136,
+  "media": [
+    {
+      "media_type": "box-2D",
+      "esde_alias": "covers",
+      "category": "image",
+      "region": "us",
+      "content_type": "image/png",
+      "size_bytes": 19912,
+      "sha256": "...",
+      "url": "/v1/games/1/media/box-2D?region=us"
+    }
+  ]
+}
+```
+
+### Batch Lookup (`POST /v1/games/lookup/batch`)
+
+Executes up to **200 items** in a single read-only SQLite transaction (`1 MiB` max request body). Does not accept `providers` or `refresh`.
+
+- Setting `"fetch": true` performs inline upstream fetches for at most **10 cache misses** per batch request.
+- Always returns HTTP `200 OK` with per-item `status: "hit" | "miss" | "error"`.
+
+```bash
+curl -s -X POST http://localhost:8080/v1/games/lookup/batch \
+  -H "Content-Type: application/json" \
+  -d '{
+    "fetch": false,
+    "items": [
+      {"system": "snes", "crc32": "B19ED489"},
+      {"system": "nes", "filename": "Super Mario Bros. (World).nes"}
+    ]
+  }'
+```
+
+### Full-Text Search (`GET /v1/games/search`)
+
+Searches `canonical_title` and `alt_titles` via SQLite FTS5 (`games_fts`).
+
+| Parameter | Default | Constraints |
+|---|---|---|
+| `q` *(required)* | — | Search query string. |
+| `system` | `""` | Optional system slug/alias filter. |
+| `limit` | `25` | Clamped to `1..100`. |
+| `offset` | `0` | Non-negative pagination offset. |
+
+Returns `{"items": [...], "limit": 25, "offset": 0, "has_more": true}`.
+
+### Game Detail & Media Streaming
+
+- **`GET /v1/games/{id}`** — Returns the canonical game record plus its `media` summary array (with `ETag` / `304`).
+- **`GET /v1/games/{id}/media/{type}`** — Streams the cached media file (with `ETag`, `304`, and HTTP `Range` support) or fetches it on demand into `MediaCAS`:
+  - `type` accepts any ScreenScraper slug (`box-2D`, `ss`, `wheel`, `video`, etc.) or ES-DE / SteamGridDB alias (`covers`, `grids`, `screenshots`, `marquees`, `logos`, `heroes`, etc.).
+  - `region` *(optional)* — Preferred region code (e.g. `us`, `eu`, `jp`).
+  - `fetch` — Unlike `/v1/games/lookup`, **`fetch` dynamically defaults to `true`** whenever an enabled provider can supply that game's media type:
+    - ScreenScraper: server creds configured **and** `game.screenscraper_id > 0`
+    - IGDB: enabled **and** `game.igdb_id > 0` **and** supports the media type (`box-2D`, `ss`, `fanart`)
+    - SteamGridDB: enabled **and** supports the media type (`box-2D`, `fanart`, `wheel`, `icon`; resolves by title on demand)
+    Pass `?fetch=false` for strictly cache-only requests.
+  - `refresh` — Supports `?refresh=true` and `Cache-Control: no-cache` to bypass cached media and re-fetch.
+  - Returns `503 Service Unavailable` with `Retry-After` if upstream quota circuit breaker is open.
+
+### Media Type Aliases
+
+| ES-DE / SteamGridDB Alias | Canonical ScreenScraper Slug | Reverse Mapping (`esde_alias`) |
+|---|---|---|
+| `covers`, `grids` | `box-2D` | `box-2D` → `covers` |
+| `3dboxes` | `box-3D` | `box-3D` → `3dboxes` |
+| `backcovers` | `box-2D-back` | `box-2D-back` → `backcovers` |
+| `screenshots` | `ss` | `ss` → `screenshots` |
+| `titlescreens` | `sstitle` | `sstitle` → `titlescreens` |
+| `marquees`, `logos` | `wheel` | `wheel`, `wheel-hd`, `wheel-steel`, `screenmarquee` → `marquees` |
+| `miximages` | `mixrbv2` | `mixrbv2`, `mixrbv1` → `miximages` |
+| `physicalmedia` | `support-2D` | `support-2D`, `support-texture` → `physicalmedia` |
+| `fanart`, `heroes` | `fanart` | `fanart` → `fanart` |
+| `icons` | `icon` | `icon` → `icons` |
+| `manuals` | `manuel` | `manuel` → `manuals` |
+| `videos` | `video` | `video`, `video-normalized` → `videos` |
+
+### Admin Endpoints (`/v1/admin/*`)
+
+All `/v1/admin/*` endpoints require `X-API-Key` or `Authorization: Bearer` matching `server.api_key`:
+
+- **`POST /v1/admin/sweep`** — Immediately purges expired cache rows and runs LRU media eviction (`{"expired_rows_purged": ..., "blobs_evicted": ...}`).
+- **`GET /v1/admin/status`** — Authenticated alias of `GET /v1/stats`.
+- **`POST /v1/admin/prewarm`** — Starts a background `PriorityLow` trickle pre-warm job (`64 KiB` max JSON body). Returns `202 Accepted` with job status, or `409 Conflict` (`already_running`) if a job is already active:
+  ```json
+  {
+    "mode": "missing_db",
+    "provider": "hasheous",
+    "system": "snes",
+    "media_types": ["box-2D", "ss"],
+    "limit": 500,
+    "daemon": false
+  }
+  ```
+- **`GET /v1/admin/prewarm`** — Returns current/last trickle job status and counters.
+- **`DELETE /v1/admin/prewarm`** — Cancels the running trickle pre-warm job.
+
+---
+
+## ScreenScraper API v2 Proxy (`/api2/*` & `/medias/*`)
+
+RetroCache implements a strict allowlist of **13 `/api2/*.php` endpoints** plus static `/medias/{path...}` (identical on port `:8080` and MITM ports `:8888` / `:8443`):
+
+- **Metadata & Search**:
+  - `GET /api2/jeuInfos.php`
+  - `GET /api2/jeuRecherche.php`
+  - `GET /api2/ssuserInfos.php`
+- **Static Lists** (cached for `list_cache_ttl`, default `720h`):
+  - `GET /api2/systemesListe.php`
+  - `GET /api2/genresListe.php`
+  - `GET /api2/regionsListe.php`
+  - `GET /api2/languesListe.php`
+  - `GET /api2/mediasJeuListe.php`
+- **Media Endpoints** (backed by `MediaCAS`):
+  - `GET /api2/mediaJeu.php`
+  - `GET /api2/mediaVideoJeu.php`
+  - `GET /api2/mediasJeu.php`
+  - `GET /api2/mediaSysteme.php`
+  - `GET /api2/mediaVideoSysteme.php`
+  - `GET /medias/{path...}`
+
+**Key ScreenScraper Proxy Behaviors:**
+- **Default output format**: Matches upstream ScreenScraper — omitted `output` defaults to **`xml`** (`output=json` or `output=xml` supported; cached raw JSON↔XML is converted on the fly across formats on `HIT-ALIAS`).
+- **O(1) local checksum validation**: When a client passes `crc`, `md5`, or `sha1` to a cached media endpoint, RetroCache validates the hash against the stored blob metadata in O(1) and returns `CRCOK` / `MD5OK` / `SHA1OK` without transferring bytes.
+- **Credential scrubbing & URL rewriting**: Server credentials (`devid`, `devpassword`, `ssid`, `sspassword`) are stripped before caching `provider_responses` and rewritten media URLs. In reverse-proxy mode (`:8080`), media URLs point at RetroCache's public base URL; in MITM mode, they stay on `https://<intercepted-host>` (with `http://` upgraded to `https://` and `:80` stripped).
+- **Thread amplification**: `ssuserInfos.php` rewrites `maxthreads` to `screenscraper.advertise_max_threads` (default `8`) so scrapers parallelize LAN cache hits while upstream misses stay capped at `screenscraper.max_threads`.
+- **Pre-warm synthesis**: When `synthesize_mode: "prefer_prewarm"` (default) and a game has canonical metadata (+ media if `prefer_prewarm_require_media: true`), RetroCache synthesizes a complete ScreenScraper JSON/XML response (`X-RetroCache: SYNTHETIC`) with zero upstream calls. Synthetic game IDs for games without a real `screenscraper_id` start at **`900000001`** (`900000000 + game.ID`).
+- **Developer debug mode**: Requests containing `devdebugpassword` bypass both cache and `refresh_cooldown`, and `devdebugpassword` is redacted from all logs and error messages.

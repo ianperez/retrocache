@@ -7,6 +7,9 @@ RetroCache ships as a single static Go binary (no CGO, pure-Go SQLite via `moder
   - [Hardened Container Runtime & `/tmp` Sizing](#hardened-container-runtime--tmp-sizing)
   - [Optional MITM Ports](#optional-mitm-ports)
 - [Native Go Binary & `systemd`](#native-go-binary--systemd)
+  - [Pre-Built Static Binaries (GitHub Releases)](#pre-built-static-binaries-github-releases)
+  - [Build from Source](#build-from-source)
+  - [Sample `systemd` Unit](#sample-systemd-unit)
 - [Reverse Proxy Examples](#reverse-proxy-examples)
   - [Caddy (LAN-Only Example)](#caddy-lan-only-example)
   - [Nginx](#nginx)
@@ -18,16 +21,26 @@ RetroCache ships as a single static Go binary (no CGO, pure-Go SQLite via `moder
 
 ## Docker Compose (Recommended)
 
+Official multi-arch (`linux/amd64`, `linux/arm64`) distroless images are published to GitHub Container Registry at **`ghcr.io/ianperez/retrocache`** (pin a minor/patch tag like `:0.1` or `:0.1.0` for production). Because `.env` is optional (`required: false`), you can download [docker-compose.yml](../docker-compose.yml) standalone without cloning the repository:
+
 ```bash
-# 1. Copy example environment file and configure any provider keys you want
+# 1. Optional: copy example environment file and configure any provider keys you want
 cp .env.example .env
 
-# 2. Build and start the distroless container
-docker compose up -d --build
+# 2. Pull and start the distroless container
+docker compose up -d
 
 # 3. Verify health and provider status
 curl -s http://localhost:8080/v1/health
 curl -s http://localhost:8080/v1/stats
+```
+
+*(To build locally from a source checkout instead of pulling from GHCR, uncomment the `build:` block in [docker-compose.yml](../docker-compose.yml) or add a `docker-compose.override.yml` and run `docker compose up -d --build`.)*
+
+Verify container build provenance (optional, requires [GitHub CLI](https://cli.github.com/)):
+
+```bash
+gh attestation verify oci://ghcr.io/ianperez/retrocache:0.1.0 -R ianperez/retrocache
 ```
 
 > [!NOTE]
@@ -89,6 +102,31 @@ Mapping host port `443` to unprivileged container port `8443` keeps Mode 2 fully
 ---
 
 ## Native Go Binary & `systemd`
+
+### Pre-Built Static Binaries (GitHub Releases)
+
+Pre-built static `CGO_ENABLED=0` archives for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64` (plus SHA-256 `checksums.txt`) are published on [GitHub Releases](https://github.com/ianperez/retrocache/releases):
+
+```bash
+# Example: download and verify Linux amd64 v0.1.0
+VER=0.1.0
+curl -fsSLO "https://github.com/ianperez/retrocache/releases/download/v${VER}/retrocache_${VER}_linux_amd64.tar.gz"
+curl -fsSLO "https://github.com/ianperez/retrocache/releases/download/v${VER}/checksums.txt"
+
+# Verify SHA-256 checksum (Linux)
+sha256sum -c --ignore-missing checksums.txt
+# On macOS:
+# grep "retrocache_${VER}_darwin_arm64.tar.gz" checksums.txt | shasum -a 256 -c
+
+# Optional: verify GitHub Artifact Attestation
+gh attestation verify "retrocache_${VER}_linux_amd64.tar.gz" -R ianperez/retrocache
+
+# Extract and run
+tar -xzf "retrocache_${VER}_linux_amd64.tar.gz"
+cd "retrocache_${VER}_linux_amd64"
+cp config.example.yaml config.yaml
+./retrocache serve --config config.yaml
+```
 
 ### Build from Source
 
@@ -216,12 +254,14 @@ labels:
 
 ### Upgrading
 
-RetroCache applies SQLite schema and Go data migrations automatically on startup (`schema_migrations`). To upgrade:
+RetroCache applies SQLite schema and Go data migrations automatically on startup (`schema_migrations`). To upgrade with Docker Compose:
 
 ```bash
-git pull
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
+
+*(If building locally from source, run `git pull && docker compose up -d --build` after uncommenting `build:` in `docker-compose.yml`.)*
 
 ### Backups
 

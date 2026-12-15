@@ -1,9 +1,12 @@
 services:
   retrocache:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: retrocache:latest
+    # Official multi-arch (linux/amd64, linux/arm64) distroless image from GHCR.
+    # For production, pin a minor or patch release tag (e.g. :0.1 or :0.1.0).
+    image: ghcr.io/ianperez/retrocache:latest
+    # To build locally from source instead, uncomment the build block below:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
     container_name: retrocache
     restart: unless-stopped
     stop_grace_period: 25s

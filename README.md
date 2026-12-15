@@ -18,11 +18,11 @@ A lightweight, self-hosted retro game metadata caching proxy and multi-source ag
 ## Quick Start (Docker Compose)
 
 ```bash
-# 1. Copy example env file and configure any provider keys you want to enable
+# 1. Optional: copy example env file and add any provider keys you want to enable
 cp .env.example .env
 
-# 2. Build and start the distroless container (non-root UID 65532, read-only rootfs, native HEALTHCHECK)
-docker compose up -d --build
+# 2. Pull and start the official multi-arch distroless container (UID 65532, read-only rootfs, native HEALTHCHECK)
+docker compose up -d
 
 # 3. Verify health & provider status
 curl -s http://localhost:8080/v1/health
@@ -33,7 +33,7 @@ docker compose exec retrocache /retrocache stats
 docker compose exec retrocache /retrocache prewarm --missing-db --provider hasheous
 ```
 
-For host bind mounts, native Go builds (`CGO_ENABLED=0`), `systemd`, and Caddy/Nginx/Traefik reverse proxies, see the [Installation & Deployment Guide](./docs/installation.md).
+For host bind mounts, pre-built static binaries ([GitHub Releases](https://github.com/ianperez/retrocache/releases)), local source builds (`CGO_ENABLED=0`), `systemd`, and Caddy/Nginx/Traefik reverse proxies, see the [Installation & Deployment Guide](./docs/installation.md).
 
 ## Documentation
 

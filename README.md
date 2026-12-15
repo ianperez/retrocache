@@ -5,6 +5,9 @@ A lightweight, self-hosted retro game metadata caching proxy and multi-source ag
 - **License**: `AGPL-3.0-or-later` (see [LICENSE](./LICENSE))
 - **Status**: ScreenScraper API v2 reverse proxy, optional transparent HTTPS MITM proxy (Mode 1 `CONNECT` & Mode 2 DNS-override TLS), multi-provider `/v1/*` aggregator (**ScreenScraper**, **Hasheous**, **IGDB v4**, **SteamGridDB v2**), extensionless SHA-256 CAS media store with LRU eviction, SQLite WAL + FTS5 canonical index, open-dataset/ES-DE/Skyscraper pre-warmers, safe-by-default `.tar.zst` snapshots, and hardened distroless Docker packaging.
 
+> [!NOTE]
+> **AI-Assisted Development**: This project was developed with substantial assistance from AI coding tools under human direction. All architecture decisions, security invariants, and features were reviewed, covered by automated tests (`go test -race ./...`), and verified against live providers and real ROM datasets; however, as with any self-hosted network service, please review the configuration and security defaults (such as keeping `mitm.enabled: false` unless needed) before deploying.
+
 ## Quick Start (Docker Compose)
 
 ```bash

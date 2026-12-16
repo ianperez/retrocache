@@ -1,12 +1,14 @@
 # API Reference
 
-RetroCache exposes two HTTP surfaces on `server.listen_addr` (default `:8080`):
-1. The **Unified REST API (`/v1/*`)** for modern frontends (such as RetroShelf), scripts, and batch tools.
-2. The **ScreenScraper API v2 Reverse Proxy (`/api2/*` & `/medias/*`)** for ScreenScraper-compatible clients.
+RetroCache exposes three HTTP surfaces on `server.listen_addr` (default `:8080`):
+1. The **Embedded Web Dashboard (`/` & `/assets/*`)** for browsing cached games, monitoring quota/providers, and optional Admin controls (disable via `server.ui_enabled: false`).
+2. The **Unified REST API (`/v1/*`)** for modern frontends (such as RetroShelf), scripts, and batch tools.
+3. The **ScreenScraper API v2 Reverse Proxy (`/api2/*` & `/medias/*`)** for ScreenScraper-compatible clients.
 
 - [Conventions, Headers & Auth](#conventions-headers--auth)
 - [Unified REST API (`/v1/*`)](#unified-rest-api-v1)
   - [Health, Stats, Systems & CA](#health-stats-systems--ca)
+  - [Browse Catalog (`GET /v1/games`)](#browse-catalog-get-v1games)
   - [Game Lookup (`GET /v1/games/lookup`)](#game-lookup-get-v1gameslookup)
   - [Batch Lookup (`POST /v1/games/lookup/batch`)](#batch-lookup-post-v1gameslookupbatch)
   - [Full-Text Search (`GET /v1/games/search`)](#full-text-search-get-v1gamessearch)
@@ -53,12 +55,11 @@ JSON API errors use a consistent envelope:
 - **`/v1/systems`, `/v1/games/lookup`, `/v1/games/{id}`**: Emit a strong 128-bit SHA-256 `ETag` and `Cache-Control: public, max-age=60, must-revalidate`, honoring `If-None-Match` (including weak `W/"..."`, comma-separated lists, and `*`) with `304 Not Modified`.
 - **`/v1/games/{id}/media/{type}`**: Emits the full blob SHA-256 `ETag: "<sha256>"`, `Cache-Control: public, max-age=3600`, `If-None-Match` (`304`), and full HTTP `Range` (`206 Partial Content`) support.
 - **`/v1/ca.crt`**: Emits `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- **`/v1/health`, `/v1/stats`, `/v1/games/search`**: Do not emit `ETag` caching headers.
+- **`/v1/health`, `/v1/stats`, `/v1/games`, `/v1/games/search`**: Do not emit `ETag` caching headers.
 
 ### CORS & Admin Authentication
 
-- **CORS** (`server.cors_allowed_origins`): Emits `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, If-None-Match`, and `Access-Control-Expose-Headers: ETag, X-RetroCache, X-RetroCache-Refresh, Retry-After`.
-  *(Note: `DELETE` is not included in `Access-Control-Allow-Methods`, so browser-origin callers cannot directly invoke `DELETE /v1/admin/prewarm` cross-origin.)*
+- **CORS** (`server.cors_allowed_origins`): Emits `Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, If-None-Match`, and `Access-Control-Expose-Headers: ETag, X-RetroCache, X-RetroCache-Refresh, Retry-After`.
 - **Admin Authentication (`/v1/admin/*`)**: Supply `X-API-Key: <key>` or `Authorization: Bearer <key>` matching `server.api_key`.
   - If `server.api_key` is empty, **all** `/v1/admin/*` endpoints (including read-only `GET` routes) return **`403 Forbidden`** (`admin_disabled`).
   - If the header is missing or invalid, they return **`401 Unauthorized`** (`unauthorized`).
@@ -70,9 +71,21 @@ JSON API errors use a consistent envelope:
 ### Health, Stats, Systems & CA
 
 - **`GET /v1/health`** — Probes SQLite (`200 OK` with `{"status":"ok","database":"ok","timestamp":...}`, or `503 Service Unavailable` when degraded).
-- **`GET /v1/stats`** — Returns storage counts/sizes (`games_count`, `rom_hashes_count`, `media_blobs_count`, per-category bytes), ScreenScraper `quota` snapshot, per-provider `providers` status, active `prewarm` job status, and non-sensitive `mitm` status (never leaks filesystem paths or `upstream_dns`).
+- **`GET /v1/stats`** — Returns running `version`, storage counts/sizes (`games_count`, `rom_hashes_count`, `media_blobs_count`, per-category bytes), ScreenScraper `quota` snapshot, per-provider `providers` status, active `prewarm` job status, and non-sensitive `mitm` status (never leaks filesystem paths or `upstream_dns`).
 - **`GET /v1/systems`** — Returns all registered canonical systems (81 built-in systems with ScreenScraper IDs, IGDB platform IDs, LaunchBox names, and Libretro aliases). Supports `ETag` / `304`.
 - **`GET /v1/ca.crt`** — Downloads the public MITM Root CA PEM (`application/x-pem-file`) when `mitm.enabled: true`. Returns **`404 Not Found`** when MITM is disabled.
+
+### Browse Catalog (`GET /v1/games`)
+
+Returns a paginated alphabetical (`canonical_title COLLATE NOCASE ASC, id ASC`) list of cached canonical games backed by covering SQLite indexes (`idx_games_title_nocase` / `idx_games_system_title_nocase`).
+
+| Parameter | Default | Constraints |
+|---|---|---|
+| `system` | `""` | Optional system slug/alias filter. |
+| `limit` | `25` | Clamped to `1..100`. |
+| `offset` | `0` | Non-negative pagination offset. |
+
+Returns `{"items": [...], "limit": 25, "offset": 0, "has_more": true}` (`"items": []` when empty).
 
 ### Game Lookup (`GET /v1/games/lookup`)
 
@@ -159,7 +172,7 @@ curl -s -X POST http://localhost:8080/v1/games/lookup/batch \
 
 ### Full-Text Search (`GET /v1/games/search`)
 
-Searches `canonical_title` and `alt_titles` via SQLite FTS5 (`games_fts`).
+Searches `canonical_title`, `alt_titles`, and `description` via SQLite FTS5 (`games_fts`).
 
 | Parameter | Default | Constraints |
 |---|---|---|

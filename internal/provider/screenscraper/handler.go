@@ -892,6 +892,11 @@ func (s *Service) serveBlobResponse(
 	s.flusher.TouchBlob(blob.SHA256, s.nowFunc())
 	w.Header().Set("X-RetroCache", cacheStatus)
 	w.Header().Set("Content-Type", blob.ContentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'none'; object-src 'none'; style-src 'unsafe-inline'")
+	if strings.Contains(strings.ToLower(blob.ContentType), "svg") {
+		w.Header().Set("Content-Disposition", "attachment")
+	}
 	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, blob.SHA256))
 	w.Header().Set("Cache-Control", "public, max-age=3600, must-revalidate")
 	http.ServeContent(w, r, blob.SHA256, time.Unix(blob.CreatedAt, 0).UTC(), f)

@@ -8,8 +8,10 @@ server:
   public_base_url: ""
   trusted_proxies: []
   cors_allowed_origins: []
-  # Required to enable mutating /v1/admin/* endpoints (closed by default when empty).
+  # Required to enable all /v1/admin/* endpoints (closed by default when empty).
   api_key: ""
+  # Serve the embedded Web Dashboard at "/" and "/assets/*" (set false for API-only deployments).
+  ui_enabled: true
   refresh_cooldown: "5m"
   log_format: "text"   # "text" or "json"
   log_level: "info"    # "debug", "info", "warn", "error"
@@ -43,13 +45,16 @@ providers:
   order: ["screenscraper", "hasheous", "igdb", "steamgriddb"]
 
 screenscraper:
+  # Optional upstream URL overrides (defaults shown):
+  # base_url: "https://api.screenscraper.fr/api2"
+  # media_base_url: "https://neoclone.screenscraper.fr"
   devid: ""
   devpassword: ""
   softname: "retrocache"
   ssid: ""
   sspassword: ""
   # "server_preferred" uses server credentials (falling back to client creds) and scrubs media URLs.
-  # "client_passthrough" forwards client creds (requires server creds if scrub_media_urls is true).
+  # "client_passthrough" forwards client creds on metadata requests (still requires server devid/devpassword at startup to re-fetch scrubbed media URLs).
   credential_mode: "server_preferred"
   max_threads: 2
   max_rpm: 60

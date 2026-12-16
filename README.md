@@ -13,6 +13,7 @@ A lightweight, self-hosted retro game metadata caching proxy and multi-source ag
 - **ScreenScraper API v2 Reverse Proxy & Opt-In MITM**: Cache ScreenScraper metadata and artwork across all LAN devices; optionally intercept unmodified scrapers (ES-DE, Skyscraper, Skraper, Batocera, RetroBat) via explicit `CONNECT` proxy (`:8888`) or DNS-override TLS (`:8443`) with allowlist-only leaf certificates and loop protection.
 - **Multi-Provider `/v1/*` Aggregator**: Automatically falls through **ScreenScraper → Hasheous (keyless hash-to-ID bridge) → IGDB v4 → SteamGridDB v2** with `ETag` caching, batch lookup, and FTS5 search.
 - **Deduplicated MediaCAS & SQLite WAL**: Pure-Go `CGO_ENABLED=0` static binary with extensionless SHA-256 media deduplication, per-category (`image`/`video`/`manual`) LRU caps, and classic-game immutability + Stale-While-Revalidate.
+- **Embedded Web Dashboard (`/`)**: Offline-first status, provider/quota monitor, FTS5 catalog browser with cached media previews, MITM Root CA download, and optional `sessionStorage`-unlocked Admin controls.
 - **Zero-Quota Pre-Warming & Portable Snapshots**: Pre-populate from LaunchBox, No-Intro/Redump/Libretro (`.dat`/`.zip`/`.rdb`), and existing ES-DE/Skyscraper caches, or move libraries via `.tar.zst` snapshots (restricted third-party API entries stripped by default).
 
 ## Quick Start (Docker Compose)
@@ -24,7 +25,8 @@ cp .env.example .env
 # 2. Pull and start the official multi-arch distroless container (UID 65532, read-only rootfs, native HEALTHCHECK)
 docker compose up -d
 
-# 3. Verify health & provider status
+# 3. Open the embedded Web Dashboard or verify health/stats via curl
+#    http://localhost:8080/
 curl -s http://localhost:8080/v1/health
 curl -s http://localhost:8080/v1/stats
 

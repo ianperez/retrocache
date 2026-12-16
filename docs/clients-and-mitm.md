@@ -144,7 +144,7 @@ Mode 2 is designed for handhelds and consoles that lack proxy configuration.
 MITM listeners (`:8888` and `:8443`) **strictly isolate** intercepted traffic:
 
 - **Served routes**: Only the **13 core ScreenScraper `/api2/*.php` endpoints** (`jeuInfos.php`, `ssuserInfos.php`, `jeuRecherche.php`, `systemesListe.php`, `genresListe.php`, `regionsListe.php`, `languesListe.php`, `mediasJeuListe.php`, `mediaJeu.php`, `mediaVideoJeu.php`, `mediasJeu.php`, `mediaSysteme.php`, `mediaVideoSysteme.php`) plus `/medias/{path...}`.
-- **Route isolation**: All other paths — including `/v1/*` and `/v1/admin/*` — return **`404 Not Found`** on MITM listeners.
+- **Route isolation**: All other paths — including `/`, `/assets/*`, `/v1/*`, and `/v1/admin/*` — return **`404 Not Found`** on MITM listeners.
 - **Unspoofable MITM context**: MITM mode is propagated via an internal typed `context.Context` key (never via HTTP headers), so requests to port `:8080` cannot spoof MITM URL rewriting.
 - **Header hygiene**: `Proxy-*` (including `Proxy-Authorization`, never logged) and `Connection`-nominated hop-by-hop headers are stripped before dispatch.
 

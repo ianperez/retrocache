@@ -19,6 +19,7 @@ import (
 	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
+	"github.com/ianperez/retrocache/internal/webui"
 )
 
 // MITMProvider exposes runtime MITM status and public Root CA PEM to the API server.
@@ -39,6 +40,7 @@ type Server struct {
 	quota   *upstream.QuotaGuard
 	trickle *prewarm.TrickleManager
 	mitm    MITMProvider
+	version string
 	logger  *slog.Logger
 	mux     *http.ServeMux
 }
@@ -87,6 +89,11 @@ func (s *Server) SetMITMProvider(mp MITMProvider) {
 	s.mitm = mp
 }
 
+// SetVersion records the running RetroCache version string for /v1/stats reporting.
+func (s *Server) SetVersion(v string) {
+	s.version = strings.TrimSpace(v)
+}
+
 func (s *Server) registerRoutes() {
 	// ScreenScraper API v2 Reverse Proxy & static /medias/* cache
 	s.mux.HandleFunc("/api2/", s.ss.ServeAPI2)
@@ -96,6 +103,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/health", s.handleHealth)
 	s.mux.HandleFunc("GET /v1/stats", s.handleStats)
 	s.mux.HandleFunc("GET /v1/systems", s.handleListSystems)
+	s.mux.HandleFunc("GET /v1/games", s.handleListGames)
 	s.mux.HandleFunc("GET /v1/games/lookup", s.handleGameLookup)
 	s.mux.HandleFunc("POST /v1/games/lookup/batch", s.handleGameLookupBatch)
 	s.mux.HandleFunc("GET /v1/games/search", s.handleGameSearch)
@@ -111,6 +119,11 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /v1/admin/prewarm", s.requireAdminAuth(http.HandlerFunc(s.handleAdminPrewarmStart)))
 	s.mux.Handle("GET /v1/admin/prewarm", s.requireAdminAuth(http.HandlerFunc(s.handleAdminPrewarmStatus)))
 	s.mux.Handle("DELETE /v1/admin/prewarm", s.requireAdminAuth(http.HandlerFunc(s.handleAdminPrewarmCancel)))
+
+	// Embedded Web Dashboard (GET /{$} and allowlisted GET /assets/{file}; disabled when server.ui_enabled=false)
+	if s.cfg.Server.UIEnabled {
+		webui.RegisterRoutes(s.mux)
+	}
 }
 
 // Handler returns the root http.Handler wrapped with recovery, CORS, and structured access logging.
@@ -165,7 +178,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 		if origin != "" && isOriginAllowed(origin, allowed) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, If-None-Match")
 			w.Header().Set("Access-Control-Expose-Headers", "ETag, X-RetroCache, X-RetroCache-Refresh, Retry-After")
 		}

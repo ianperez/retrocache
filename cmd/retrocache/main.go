@@ -34,7 +34,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var version = "0.1.0-dev"
+var version = "0.2.0-dev"
 
 func main() {
 	var configPath string
@@ -455,6 +455,7 @@ func runServe(configPath string) error {
 	trickleMgr.SetAggregator(agg)
 
 	apiServer := api.NewServer(cfg, store, cas, flusher, systems, ssService, quota, logger)
+	apiServer.SetVersion(version)
 	apiServer.SetAggregator(agg)
 	apiServer.SetTrickleManager(trickleMgr)
 

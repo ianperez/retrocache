@@ -109,7 +109,7 @@ func (m *TrickleManager) Start(req TrickleRequest) (TrickleStatus, error) {
 	}
 
 	m.mu.Lock()
-	if m.status.State == "running" || m.status.State == "paused_quota" {
+	if m.cancelJob != nil {
 		m.mu.Unlock()
 		return TrickleStatus{}, ErrTrickleAlreadyRunning
 	}
@@ -142,7 +142,7 @@ func (m *TrickleManager) RunSync(ctx context.Context, req TrickleRequest) (Trick
 		return TrickleStatus{}, err
 	}
 	m.mu.Lock()
-	if m.status.State == "running" || m.status.State == "paused_quota" {
+	if m.cancelJob != nil {
 		m.mu.Unlock()
 		return TrickleStatus{}, ErrTrickleAlreadyRunning
 	}
@@ -167,9 +167,8 @@ func (m *TrickleManager) RunSync(ctx context.Context, req TrickleRequest) (Trick
 func (m *TrickleManager) Cancel() bool {
 	m.mu.Lock()
 	cancel := m.cancelJob
-	running := m.status.State == "running" || m.status.State == "paused_quota"
 	m.mu.Unlock()
-	if cancel != nil && running {
+	if cancel != nil {
 		cancel()
 		return true
 	}

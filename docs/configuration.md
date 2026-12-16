@@ -56,6 +56,7 @@ Keys marked **YAML-only** have no corresponding `RETROCACHE_*` environment varia
 | `server.trusted_proxies` | *(YAML-only)* | `[]` | List of proxy IPs/CIDRs allowed to supply `X-Forwarded-Proto` / `X-Forwarded-Host`. |
 | `server.cors_allowed_origins` | *(YAML-only)* | `[]` | Allowed browser CORS origins (`*` or exact origin strings). |
 | `server.api_key` | `RETROCACHE_API_KEY` *(setStr)* | `""` | Admin API key. Gates **all** `/v1/admin/*` endpoints (including read-only `GET /v1/admin/status` and `GET /v1/admin/prewarm`). When empty, all `/v1/admin/*` routes return `403`. |
+| `server.ui_enabled` | `RETROCACHE_UI_ENABLED` | `true` | Serve the embedded Web Dashboard at `/` and `/assets/*` (set `false` to return `404` for API-only deployments). |
 | `server.refresh_cooldown` | *(YAML-only)* | `"5m"` | Per-item cooldown throttling `?refresh=true` / `Cache-Control: no-cache` upstream re-fetches. |
 | `server.log_format` | `RETROCACHE_LOG_FORMAT` | `"text"` | Log encoding: `"text"` or `"json"`. |
 | `server.log_level` | `RETROCACHE_LOG_LEVEL` | `"info"` | Log verbosity: `"debug"`, `"info"`, `"warn"`, or `"error"`. |

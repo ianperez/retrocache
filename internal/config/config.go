@@ -95,6 +95,7 @@ type ServerConfig struct {
 	TrustedProxies     []string `yaml:"trusted_proxies"`
 	CORSAllowedOrigins []string `yaml:"cors_allowed_origins"`
 	APIKey             string   `yaml:"api_key"`
+	UIEnabled          bool     `yaml:"ui_enabled"`
 	RefreshCooldown    Duration `yaml:"refresh_cooldown"`
 	LogFormat          string   `yaml:"log_format"`
 	LogLevel           string   `yaml:"log_level"`
@@ -166,6 +167,7 @@ func Default() *Config {
 	return &Config{
 		Server: ServerConfig{
 			ListenAddr:      ":8080",
+			UIEnabled:       true,
 			RefreshCooldown: Duration{5 * time.Minute},
 			LogFormat:       "text",
 			LogLevel:        "info",
@@ -339,6 +341,7 @@ func applyEnvOverrides(cfg *Config) {
 	setNonEmptyStr("RETROCACHE_LISTEN_ADDR", &cfg.Server.ListenAddr)
 	setStr("RETROCACHE_PUBLIC_BASE_URL", &cfg.Server.PublicBaseURL)
 	setStr("RETROCACHE_API_KEY", &cfg.Server.APIKey)
+	setBool("RETROCACHE_UI_ENABLED", &cfg.Server.UIEnabled)
 	setNonEmptyStr("RETROCACHE_LOG_FORMAT", &cfg.Server.LogFormat)
 	setNonEmptyStr("RETROCACHE_LOG_LEVEL", &cfg.Server.LogLevel)
 

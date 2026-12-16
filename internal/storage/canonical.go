@@ -1063,6 +1063,79 @@ func (s *Store) SearchGames(ctx context.Context, rawQuery, systemSlug string, li
 	return items, hasMore, nil
 }
 
+// ListGames returns a paginated alphabetical list of canonical games, optionally filtered by systemSlug.
+// Uses idx_games_title_nocase / idx_games_system_title_nocase to avoid temp B-tree sorts on large catalogs.
+func (s *Store) ListGames(ctx context.Context, systemSlug string, limit, offset int) ([]Game, bool, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	probeLimit := limit + 1
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if sys := strings.ToLower(strings.TrimSpace(systemSlug)); sys != "" {
+		rows, err = s.readDB.QueryContext(ctx, `
+			SELECT
+				id, system_slug, canonical_title, normalized_title,
+				alt_titles_json, description, COALESCE(release_date,''),
+				COALESCE(developer,''), COALESCE(publisher,''), genres_json,
+				COALESCE(players,''), rating, COALESCE(region,''),
+				screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
+				source_priority, field_sources_json, provider_fetched_at, updated_at
+			FROM games
+			WHERE system_slug = ?
+			ORDER BY canonical_title COLLATE NOCASE ASC, id ASC
+			LIMIT ? OFFSET ?
+		`, sys, probeLimit, offset)
+	} else {
+		rows, err = s.readDB.QueryContext(ctx, `
+			SELECT
+				id, system_slug, canonical_title, normalized_title,
+				alt_titles_json, description, COALESCE(release_date,''),
+				COALESCE(developer,''), COALESCE(publisher,''), genres_json,
+				COALESCE(players,''), rating, COALESCE(region,''),
+				screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
+				source_priority, field_sources_json, provider_fetched_at, updated_at
+			FROM games
+			ORDER BY canonical_title COLLATE NOCASE ASC, id ASC
+			LIMIT ? OFFSET ?
+		`, probeLimit, offset)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	var items []Game
+	for rows.Next() {
+		g, err := scanGameRows(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		items = append(items, *g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := false
+	if len(items) > limit {
+		hasMore = true
+		items = items[:limit]
+	}
+	if items == nil {
+		items = []Game{}
+	}
+	return items, hasMore, nil
+}
+
 // ListSystems returns all known systems alongside cached canonical game counts.
 func (s *Store) ListSystems(ctx context.Context) ([]SystemSummary, error) {
 	rows, err := s.readDB.QueryContext(ctx, `

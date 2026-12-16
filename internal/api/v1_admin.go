@@ -21,6 +21,7 @@ type healthResponse struct {
 }
 
 type statsResponse struct {
+	Version   string                             `json:"version,omitempty"`
 	Storage   *storage.StorageStats              `json:"storage"`
 	Quota     upstream.QuotaSnapshot             `json:"quota"`
 	Providers map[string]provider.ProviderStatus `json:"providers,omitempty"`
@@ -56,6 +57,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := statsResponse{
+		Version: s.version,
 		Storage: st,
 		Quota:   s.quota.Snapshot(),
 	}

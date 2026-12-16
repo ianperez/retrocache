@@ -81,13 +81,13 @@ RetroCache embeds pure-Go SQLite (`modernc.org/sqlite`, `CGO_ENABLED=0`) using *
 |---|---|
 | `systems` | 81 built-in systems seeded from [systems_map.yaml](../internal/config/systems_map.yaml) plus auto-provisioned `ss-<id>` entries. |
 | `games` | Canonical deduplicated game records with per-system unique external IDs (`screenscraper_id`, `igdb_id`, `steamgriddb_id`, `launchbox_id`), `normalized_title`, and `field_sources_json`. |
-| `games_fts` | FTS5 virtual table synchronized via triggers across `canonical_title` and `alt_titles`. |
+| `games_fts` | FTS5 virtual table synchronized via triggers across `canonical_title`, `alt_titles`, and `description`. |
 | `rom_hashes` | CRC32 / MD5 / SHA-1 / filename / size indexes linking multiple regional ROM variants to a single canonical `games.id`. |
 | `provider_responses` | zstd-compressed raw upstream API payloads (`jeuInfos`, lists, searches, negative `404` entries) with scrubbed credentials and hit counters. |
-| `media_blobs` | Content-addressed binary metadata (`sha256`, `media_category`, `content_type`, `size_bytes`, `last_accessed_at`, `hit_count`). |
+| `media_blobs` | Content-addressed binary metadata (`sha256`, `media_category`, `content_type`, `size_bytes`, `last_accessed_at`, `access_count`). |
 | `media_assets` | Maps `(game_id, media_type, region, source)` to `media_blobs.sha256` (including negative `404` media markers). |
 | `provider_state` | Persisted quota counters and circuit-breaker state across restarts (always excluded from snapshots). |
-| `schema_migrations` | Tracks SQL migrations (`001_initial.sql`, `003_per_system_provider_ids.sql`) and Go data migrations (`go_002_backfill_normalized_title`). |
+| `schema_migrations` | Tracks SQL migrations (`001_initial.sql`, `003_per_system_provider_ids.sql`, `004_games_browse_indexes.sql`) and Go data migrations (`go_002_backfill_normalized_title`). |
 
 - **Per-system provider IDs (`003_per_system_provider_ids.sql`)**: `igdb_id` and `steamgriddb_id` uniqueness is scoped per `(system_slug, <id>)` so multi-platform titles (e.g. *Chrono Trigger* on SNES, PS1, and NDS) coexist cleanly as distinct canonical games.
 - **Batched `HitFlusher`**: Cache hits increment in-memory counters and flush asynchronously to SQLite every `storage.hit_flush_interval` (default `5s`), eliminating write contention on hot read paths.
@@ -195,3 +195,4 @@ On `SIGINT` or `SIGTERM`, `cmd/retrocache/main.go` executes a deterministic 4-st
 | `internal/provider` | Multi-provider `Aggregator` plus provider packages (`screenscraper`, `hasheous`, `igdb`, `steamgriddb`). |
 | `internal/storage` | SQLite WAL + FTS5 pools, SQL/Go migrations, canonical merge & provenance, `HitFlusher`, and extensionless `MediaCAS` + LRU sweeper. |
 | `internal/upstream` | `PrioritySemaphore`, `Scheduler`, `QuotaGuard` circuit breaker, custom DNS resolver, `hopHeaderTransport`, and SSRF-guarded HTTP client. |
+| `internal/webui` | Embedded offline-first Web Dashboard (`//go:embed` HTML/CSS/JS/SVG) with allowlisted `ETag` asset serving and strict CSP headers. |

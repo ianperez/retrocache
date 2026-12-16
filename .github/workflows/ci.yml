@@ -19,6 +19,15 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - name: Verify Dockerfile and go.mod Go version parity
+        run: |
+          set -euo pipefail
+          GO_MOD_VER=$(awk '/^go [0-9]/{print $2; exit}' go.mod)
+          DOCKER_GO_VER=$(sed -nE 's/^FROM .*golang:([0-9.]+)-alpine.*/\1/p' Dockerfile | head -n1)
+          if [ -z "$GO_MOD_VER" ] || [ "$GO_MOD_VER" != "$DOCKER_GO_VER" ]; then
+            echo "::error::Go version mismatch: go.mod=${GO_MOD_VER} vs Dockerfile=${DOCKER_GO_VER}"
+            exit 1
+          fi
       - name: Vet
         run: go vet ./...
       - name: Test (race)

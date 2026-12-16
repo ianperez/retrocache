@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -245,6 +246,48 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, batchLookupResponse{Results: results})
 }
 
+func (s *Server) handleListGames(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	systemSlug := strings.TrimSpace(q.Get("system"))
+	if systemSlug != "" && s.systems != nil {
+		if resolved, ok := s.systems.ResolveSlug(systemSlug); ok {
+			systemSlug = resolved
+		}
+	}
+
+	limit := 25
+	if lStr := q.Get("limit"); lStr != "" {
+		if n, err := strconv.Atoi(lStr); err == nil {
+			limit = n
+		}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	offset := 0
+	if oStr := q.Get("offset"); oStr != "" {
+		if n, err := strconv.Atoi(oStr); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+
+	items, hasMore, err := s.store.ListGames(r.Context(), systemSlug, limit, offset)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		return
+	}
+	writeJSON(w, http.StatusOK, searchResponse{
+		Items:   items,
+		Limit:   limit,
+		Offset:  offset,
+		HasMore: hasMore,
+	})
+}
+
 func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	queryStr := strings.TrimSpace(q.Get("q"))
@@ -377,9 +420,9 @@ func (s *Server) buildGameDetail(r *http.Request, g *storage.Game) (*GameDetailR
 		if a.StatusCode != http.StatusOK || a.Blob == nil {
 			continue
 		}
-		urlPath := fmt.Sprintf("/v1/games/%d/media/%s", g.ID, a.MediaType)
+		urlPath := fmt.Sprintf("/v1/games/%d/media/%s", g.ID, url.PathEscape(a.MediaType))
 		if a.Region != "" {
-			urlPath += "?region=" + a.Region
+			urlPath += "?region=" + url.QueryEscape(a.Region)
 		}
 		mediaList = append(mediaList, GameMediaSummary{
 			MediaType:   a.MediaType,

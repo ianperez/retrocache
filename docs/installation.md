@@ -30,7 +30,7 @@ cp .env.example .env
 # 2. Pull and start the distroless container
 docker compose up -d
 
-# 3. Verify health and provider status
+# 3. Open the embedded Web Dashboard (http://localhost:8080/) or verify via curl
 curl -s http://localhost:8080/v1/health
 curl -s http://localhost:8080/v1/stats
 ```

@@ -132,24 +132,32 @@ func main() {
 	importLaunchBoxCmd.Flags().IntVar(&lbBatch, "batch-size", 2000, "SQLite batch transaction size")
 
 	var (
-		esdeDir          string
-		esdeRomsDir      string
-		esdeSystem       string
-		esdeFormat       string
-		esdeImportMedia  bool
-		esdeMaxHashBytes int64
+		esdeDir            string
+		esdeRomsDir        string
+		esdeSystem         string
+		esdeFormat         string
+		esdeImportMedia    bool
+		esdeImportMetadata bool
+		esdeMaxHashBytes   int64
 	)
 	importESDECmd := &cobra.Command{
 		Use:   "esde",
-		Short: "Import an existing ES-DE (gamelist.xml + downloaded_media) or Skyscraper cache",
+		Short: "Import media and ROM hashes (and optionally metadata) from an existing ES-DE or Skyscraper cache",
+		Long: `Import an existing ES-DE (gamelist.xml + downloaded_media) or Skyscraper cache into RetroCache.
+
+By default, only local media assets and ROM hashes are imported (--import-metadata=false) because
+ES-DE gamelist.xml does not record its upstream scraping source and may contain unscraped filenames,
+region-tagged titles, or incomplete/stale scrapes. Pass --import-metadata to include text metadata
+as a low-priority fallback (rank 55 < LaunchBox 70).`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runImportESDE(cmd.Context(), configPath, prewarm.ESDEOptions{
-				ESDEDir:      esdeDir,
-				RomsDir:      esdeRomsDir,
-				SystemSlug:   esdeSystem,
-				Format:       esdeFormat,
-				ImportMedia:  esdeImportMedia,
-				MaxHashBytes: esdeMaxHashBytes,
+				ESDEDir:        esdeDir,
+				RomsDir:        esdeRomsDir,
+				SystemSlug:     esdeSystem,
+				Format:         esdeFormat,
+				ImportMedia:    esdeImportMedia,
+				ImportMetadata: esdeImportMetadata,
+				MaxHashBytes:   esdeMaxHashBytes,
 			})
 		},
 	}
@@ -158,6 +166,7 @@ func main() {
 	importESDECmd.Flags().StringVar(&esdeSystem, "system", "", "Optional single system slug filter")
 	importESDECmd.Flags().StringVar(&esdeFormat, "format", "esde", "Library format: esde or skyscraper")
 	importESDECmd.Flags().BoolVar(&esdeImportMedia, "import-media", true, "Ingest local artwork/videos into CAS")
+	importESDECmd.Flags().BoolVar(&esdeImportMetadata, "import-metadata", false, "Also import gamelist/db text metadata as a low-priority fallback (rank 55 < LaunchBox 70)")
 	importESDECmd.Flags().Int64Var(&esdeMaxHashBytes, "max-hash-bytes", prewarm.DefaultMaxHashBytes, "Skip full hashing for ROMs larger than N bytes (0 = hash all)")
 	_ = importESDECmd.MarkFlagRequired("esde-dir")
 
@@ -732,6 +741,12 @@ func runImportLaunchBox(ctx context.Context, configPath string, opts prewarm.Lau
 }
 
 func runImportESDE(ctx context.Context, configPath string, opts prewarm.ESDEOptions) error {
+	if opts.ImportMetadata {
+		fmt.Fprintln(os.Stderr, "Warning: importing ES-DE/Skyscraper text metadata as a low-priority fallback (rank 55 < LaunchBox 70). ES-DE gamelist.xml does not record its upstream scraping source and may contain unscraped filenames, region-tagged titles, stale/inaccurate fields, or prior ScreenScraper content.")
+	} else {
+		fmt.Fprintln(os.Stderr, "Note: importing local media and ROM hashes only (skipping gamelist metadata by default because ES-DE does not record scraping provenance; pass --import-metadata to include it as a low-priority fallback). Note that local media may originate from restricted sources such as ScreenScraper if previously scraped.")
+	}
+
 	cfg, systems, store, cas, logger, err := openCLIEnv(ctx, configPath, opts.ImportMedia)
 	if err != nil {
 		return err

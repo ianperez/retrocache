@@ -68,6 +68,7 @@ type DATGame struct {
 	Name         string
 	Description  string
 	CloneOf      string
+	IsBIOS       bool
 	Developer    string
 	Publisher    string
 	ReleaseYear  string
@@ -407,6 +408,13 @@ func importDATStream(
 			title = parentTitle
 		}
 
+		relType := ""
+		if g.IsBIOS {
+			relType = storage.ReleaseTypeBIOS
+		} else {
+			relType = storage.InferReleaseTypeFromTitle(title)
+		}
+
 		in := storage.UpsertGameInput{
 			SystemSlug:        slug,
 			SystemDisplayName: displayName,
@@ -415,6 +423,7 @@ func importDATStream(
 			ReleaseDate:       formatYearMonth(g.ReleaseYear, g.ReleaseMonth),
 			Developer:         g.Developer,
 			Publisher:         g.Publisher,
+			ReleaseType:       relType,
 			Source:            "libretro",
 			FetchedAt:         now,
 			RomHashes:         g.Roms,
@@ -497,6 +506,7 @@ type logiqxHeaderXML struct {
 type logiqxGameXML struct {
 	Name         string         `xml:"name,attr"`
 	CloneOf      string         `xml:"cloneof,attr"`
+	IsBIOS       string         `xml:"isbios,attr"`
 	IsDevice     string         `xml:"isdevice,attr"`
 	IsMechanical string         `xml:"ismechanical,attr"`
 	Description  string         `xml:"description"`
@@ -560,6 +570,7 @@ func streamLogiqxXMLDAT(r io.Reader, onHeader func(name string) error, onGame fu
 				Name:        strings.TrimSpace(xg.Name),
 				Description: strings.TrimSpace(xg.Description),
 				CloneOf:     strings.TrimSpace(xg.CloneOf),
+				IsBIOS:      strings.EqualFold(strings.TrimSpace(xg.IsBIOS), "yes"),
 				Developer:   strings.TrimSpace(xg.Manufacturer),
 				ReleaseYear: strings.TrimSpace(xg.Year),
 				Genre:       strings.TrimSpace(xg.Genre),
@@ -770,6 +781,7 @@ func importRDBFile(
 			ReleaseDate:       formatYearMonth(asYearStr(rec["releaseyear"]), asYearStr(rec["releasemonth"])),
 			Developer:         asString(rec["developer"]),
 			Publisher:         asString(rec["publisher"]),
+			ReleaseType:       storage.InferReleaseTypeFromTitle(title),
 			Source:            "libretro",
 			FetchedAt:         now,
 			RomHashes:         hashes,

@@ -1,6 +1,8 @@
 package igdb
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -11,7 +13,7 @@ import (
 	"github.com/ianperez/retrocache/internal/storage"
 )
 
-const gameFields = "id,name,alternative_names.name,summary,first_release_date,genres.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,total_rating,rating,platforms,cover.image_id,screenshots.image_id,artworks.image_id,game_modes.name,multiplayer_modes.offlinemax,multiplayer_modes.onlinemax"
+const gameFields = "id,name,alternative_names.name,summary,first_release_date,genres.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,total_rating,rating,platforms,cover.image_id,screenshots.image_id,artworks.image_id,game_modes.name,multiplayer_modes.offlinemax,multiplayer_modes.onlinemax,game_type.type"
 
 var (
 	validImageIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -36,6 +38,38 @@ type GameRecord struct {
 	Artworks         []ImageRef        `json:"artworks"`
 	GameModes        []NamedRef        `json:"game_modes"`
 	MultiplayerModes []MultiplayerMode `json:"multiplayer_modes"`
+	GameType         *GameTypeRef      `json:"game_type,omitempty"`
+}
+
+// GameTypeRef decodes IGDB v4 game_type whether returned as an expanded object
+// ({"id": 0, "type": "Main Game"}), a bare legacy integer ID, or JSON null.
+type GameTypeRef struct {
+	ID   int    `json:"id,omitempty"`
+	Type string `json:"type,omitempty"`
+}
+
+// UnmarshalJSON accepts either an expanded IGDB game_type object or a bare integer ID.
+func (g *GameTypeRef) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '{' {
+		type alias GameTypeRef
+		var dec alias
+		if err := json.Unmarshal(trimmed, &dec); err != nil {
+			return err
+		}
+		*g = GameTypeRef(dec)
+		return nil
+	}
+	var id int
+	if err := json.Unmarshal(trimmed, &id); err != nil {
+		return err
+	}
+	g.ID = id
+	g.Type = ""
+	return nil
 }
 
 // NamedRef holds a simple IGDB expanded sub-object with a name field.
@@ -192,6 +226,10 @@ func ExtractUpsertInput(rec *GameRecord, systemSlug string, reqQuery storage.Loo
 		}
 	}
 
+	if rec.GameType != nil {
+		in.ReleaseType = mapIGDBGameType(rec.GameType.Type)
+	}
+
 	// Attach any queried ROM hashes so this game is immediately discoverable by hash.
 	if reqQuery.CRC32 != "" || reqQuery.MD5 != "" || reqQuery.SHA1 != "" {
 		in.RomHashes = []storage.RomHash{{
@@ -205,6 +243,17 @@ func ExtractUpsertInput(rec *GameRecord, systemSlug string, reqQuery storage.Loo
 	}
 
 	return in
+}
+
+func mapIGDBGameType(gameTypeName string) string {
+	switch strings.ToLower(strings.TrimSpace(gameTypeName)) {
+	case "main game", "bundle", "standalone expansion", "remake", "remaster", "expanded game", "port", "pack":
+		return storage.ReleaseTypeOfficial
+	case "mod":
+		return storage.ReleaseTypeROMHack
+	default:
+		return ""
+	}
 }
 
 func clampRating(v float64) float64 {

@@ -223,11 +223,12 @@ func TestESDEAndSkyscraperImportServesSyntheticOffline(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(esdeDir, "gamelists", "snes", "gamelist.xml"), []byte(gamelistXML), 0o644)
 
 	stats, err := prewarm.ImportESDE(ctx, cfg, store, cas, sysReg, prewarm.ESDEOptions{
-		ESDEDir:      esdeDir,
-		RomsDir:      romsDir,
-		Format:       "esde",
-		ImportMedia:  true,
-		MaxHashBytes: prewarm.DefaultMaxHashBytes,
+		ESDEDir:        esdeDir,
+		RomsDir:        romsDir,
+		Format:         "esde",
+		ImportMedia:    true,
+		ImportMetadata: true,
+		MaxHashBytes:   prewarm.DefaultMaxHashBytes,
 	}, nil)
 	if err != nil {
 		t.Fatalf("ImportESDE failed: %v", err)
@@ -313,12 +314,177 @@ func TestESDEAndSkyscraperImportServesSyntheticOffline(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(skyDir, "nes", "db.xml"), []byte(skyXML), 0o644)
 
 	skyStats, err := prewarm.ImportESDE(ctx, cfg, store, cas, sysReg, prewarm.ESDEOptions{
-		ESDEDir:     skyDir,
-		Format:      "skyscraper",
-		ImportMedia: true,
+		ESDEDir:        skyDir,
+		Format:         "skyscraper",
+		ImportMedia:    true,
+		ImportMetadata: true,
 	}, nil)
 	if err != nil || skyStats.GamesInserted != 1 || skyStats.MediaImported != 1 {
 		t.Fatalf("Skyscraper import failed: stats=%+v err=%v", skyStats, err)
+	}
+}
+
+func TestESDEMediaOnlyDefaultPreservesLaunchBoxMetadata(t *testing.T) {
+	cfg, sysReg, store, cas, _ := openPrewarmEnv(t)
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Seed a clean LaunchBox official record first.
+	lbID := int64(9001)
+	lbRating := 0.92
+	lbGameID, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "EarthBound",
+		Description:    "Clean curated LaunchBox description.",
+		ReleaseDate:    "1995-06-05",
+		Developer:      "Ape / HAL Laboratory",
+		Rating:         &lbRating,
+		ReleaseType:    storage.ReleaseTypeOfficial,
+		LaunchBoxID:    &lbID,
+		Source:         "launchbox",
+	})
+	if err != nil {
+		t.Fatalf("seed launchbox: %v", err)
+	}
+
+	esdeDir := filepath.Join(tmp, "ES-DE")
+	romsDir := filepath.Join(tmp, "roms")
+	_ = os.MkdirAll(filepath.Join(esdeDir, "gamelists", "snes"), 0o755)
+	_ = os.MkdirAll(filepath.Join(esdeDir, "downloaded_media", "snes", "covers"), 0o755)
+	_ = os.MkdirAll(filepath.Join(romsDir, "snes"), 0o755)
+
+	romPath := filepath.Join(romsDir, "snes", "EarthBound (USA).sfc")
+	_ = os.WriteFile(romPath, []byte("FAKE EARTHBOUND ROM"), 0o644)
+	pngBytes := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, bytes.Repeat([]byte("M"), 256)...)
+	_ = os.WriteFile(filepath.Join(esdeDir, "downloaded_media", "snes", "covers", "EarthBound (USA).png"), pngBytes, 0o644)
+
+	gamelistXML := `<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./EarthBound (USA).sfc</path>
+    <name>EarthBound (USA)(Rev 1)</name>
+    <desc>Noisy unverified ES-DE description that must not overwrite LaunchBox.</desc>
+    <rating>0.10</rating>
+  </game>
+  <game>
+    <path>./Mystery Bootleg (Taiwan)(Unl).sfc</path>
+    <name>Mystery Bootleg (Taiwan)(Unl)</name>
+    <desc>Should be skipped in media-only mode.</desc>
+  </game>
+</gameList>`
+	_ = os.WriteFile(filepath.Join(esdeDir, "gamelists", "snes", "gamelist.xml"), []byte(gamelistXML), 0o644)
+
+	// Default ImportMetadata=false (media + ROM hashes only).
+	stats, err := prewarm.ImportESDE(ctx, cfg, store, cas, sysReg, prewarm.ESDEOptions{
+		ESDEDir:      esdeDir,
+		RomsDir:      romsDir,
+		Format:       "esde",
+		ImportMedia:  true,
+		MaxHashBytes: prewarm.DefaultMaxHashBytes,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ImportESDE media-only: %v", err)
+	}
+	if stats.GamesMerged != 1 || stats.GamesInserted != 1 || stats.MediaImported != 1 {
+		t.Fatalf("unexpected media-only ES-DE stats: %+v (want merged=1 inserted=1 media=1)", stats)
+	}
+
+	gLB, err := store.GetGameByID(ctx, lbGameID)
+	if err != nil || gLB == nil {
+		t.Fatalf("GetGameByID: %v", err)
+	}
+	if gLB.CanonicalTitle != "EarthBound" || gLB.Description != "Clean curated LaunchBox description." || gLB.SourcePriority != "launchbox" {
+		t.Fatalf("media-only ES-DE polluted LaunchBox record: %+v", gLB)
+	}
+	media, err := cas.ListGameMedia(ctx, lbGameID)
+	if err != nil || len(media) != 1 {
+		t.Fatalf("expected 1 ES-DE media asset linked to LaunchBox game, got %d (err=%v)", len(media), err)
+	}
+	if media[0].Region != "" {
+		t.Fatalf("expected ES-DE imported media region to be empty (unknown), got %q", media[0].Region)
+	}
+	hashes, err := store.ListGameRomHashes(ctx, lbGameID)
+	if err != nil || len(hashes) != 1 || hashes[0].CRC32 == "" {
+		t.Fatalf("expected hashed ROM attached to LaunchBox game, got %+v (err=%v)", hashes, err)
+	}
+
+	// Standalone unknown ES-DE entry creates a minimal stub with inferred release_type and empty desc.
+	unls, _, err := store.ListGamesFiltered(ctx, storage.GameListFilter{SystemSlug: "snes", ReleaseType: storage.ReleaseTypeUnlicensed}, 10, 0)
+	if err != nil || len(unls) != 1 || unls[0].Description != "" {
+		t.Fatalf("expected 1 minimal unlicensed ES-DE stub with empty description, got %+v (err=%v)", unls, err)
+	}
+}
+
+func TestESDERomStemFallbackLinking(t *testing.T) {
+	cfg, sysReg, store, cas, _ := openPrewarmEnv(t)
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// Seed LaunchBox 3DS title with "LEGO " prefix and an unrelated game named "Disc1" to prove
+	// generic filenames (disc1.bin) are NOT used as fallback match titles.
+	lbLego := int64(50001)
+	legoID, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "n3ds",
+		CanonicalTitle: "LEGO Marvel Super Heroes: Universe in Peril",
+		Description:    "Official LaunchBox LEGO Marvel description.",
+		ReleaseType:    storage.ReleaseTypeOfficial,
+		LaunchBoxID:    &lbLego,
+		Source:         "launchbox",
+	})
+	if err != nil {
+		t.Fatalf("seed lego: %v", err)
+	}
+	lbDisc := int64(50002)
+	discID, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "n3ds",
+		CanonicalTitle: "Disc1",
+		ReleaseType:    storage.ReleaseTypeOfficial,
+		LaunchBoxID:    &lbDisc,
+		Source:         "launchbox",
+	})
+	if err != nil {
+		t.Fatalf("seed disc1: %v", err)
+	}
+
+	esdeDir := filepath.Join(tmp, "ES-DE")
+	_ = os.MkdirAll(filepath.Join(esdeDir, "gamelists", "3ds"), 0o755)
+	_ = os.MkdirAll(filepath.Join(esdeDir, "downloaded_media", "3ds", "covers"), 0o755)
+
+	pngBytes := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, bytes.Repeat([]byte("L"), 256)...)
+	_ = os.WriteFile(filepath.Join(esdeDir, "downloaded_media", "3ds", "covers", "LEGO Marvel Super Heroes - Universe in Peril (USA).png"), pngBytes, 0o644)
+
+	gamelistXML := `<?xml version="1.0"?>
+<gameList>
+  <game>
+    <path>./LEGO Marvel Super Heroes - Universe in Peril (USA).zip</path>
+    <name>Marvel Super Heroes - Universe In Peril (USA)</name>
+  </game>
+  <game>
+    <path>./MyUnmatchedTitle/disc1.bin</path>
+    <name>Totally Unmatched Game</name>
+  </game>
+</gameList>`
+	_ = os.WriteFile(filepath.Join(esdeDir, "gamelists", "3ds", "gamelist.xml"), []byte(gamelistXML), 0o644)
+
+	stats, err := prewarm.ImportESDE(ctx, cfg, store, cas, sysReg, prewarm.ESDEOptions{
+		ESDEDir:     esdeDir,
+		Format:      "esde",
+		ImportMedia: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ImportESDE fallback test: %v", err)
+	}
+	if stats.GamesMerged != 1 || stats.GamesInserted != 1 || stats.MediaImported != 1 {
+		t.Fatalf("unexpected fallback stats: %+v (want merged=1 inserted=1 media=1)", stats)
+	}
+	media, err := cas.ListGameMedia(ctx, legoID)
+	if err != nil || len(media) != 1 {
+		t.Fatalf("expected ES-DE cover linked to LEGO Marvel %d via romStem fallback, got %d (err=%v)", legoID, len(media), err)
+	}
+	// Verify generic disc1.bin did NOT falsely link to "Disc1" game.
+	discHashes, _ := store.ListGameRomHashes(ctx, discID)
+	if len(discHashes) != 0 {
+		t.Fatalf("generic disc1.bin falsely matched Disc1 game %d: %+v", discID, discHashes)
 	}
 }
 

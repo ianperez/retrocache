@@ -10,6 +10,8 @@
     lastStats: null,
     catalogQuery: "",
     catalogSystem: "",
+    catalogReleaseType: "",
+    catalogHideUnofficial: true,
     catalogOffset: 0,
     catalogReqSeq: 0,
     catalogAbort: null,
@@ -84,6 +86,30 @@
       data = await resp.json().catch(() => null);
     }
     return { resp, data };
+  }
+
+  function releaseTypeBadge(rt) {
+    if (!rt) return null;
+    const labels = {
+      official: ["Official", "badge-ok"],
+      rom_hack: ["ROM Hack", "badge-warn"],
+      homebrew: ["Homebrew", "badge-accent"],
+      unlicensed: ["Unlicensed", "badge-danger"],
+      prototype: ["Prototype", "badge-warn"],
+      demo: ["Demo", "badge-muted"],
+      bios: ["BIOS", "badge-muted"],
+    };
+    const [label, cls] = labels[rt] || [rt, "badge-muted"];
+    return el("span", `badge ${cls}`, label);
+  }
+
+  function syncCatalogFilterControls() {
+    $("catalog-search").value = state.catalogQuery;
+    $("catalog-system").value = state.catalogSystem;
+    $("catalog-release-type").value = state.catalogReleaseType;
+    const hideBox = $("catalog-hide-unofficial");
+    hideBox.checked = state.catalogHideUnofficial;
+    hideBox.disabled = state.catalogReleaseType !== "";
   }
 
   // --- Tabs ---
@@ -426,9 +452,10 @@
       btn.addEventListener("click", () => {
         state.catalogQuery = "";
         state.catalogSystem = sys.slug;
+        state.catalogReleaseType = "";
+        state.catalogHideUnofficial = true;
         state.catalogOffset = 0;
-        $("catalog-search").value = "";
-        $("catalog-system").value = sys.slug;
+        syncCatalogFilterControls();
         switchTab("catalog");
       });
       actTd.appendChild(btn);
@@ -450,6 +477,11 @@
     params.set("limit", String(PAGE_SIZE));
     params.set("offset", String(state.catalogOffset));
     if (state.catalogSystem) params.set("system", state.catalogSystem);
+    if (state.catalogReleaseType) {
+      params.set("release_type", state.catalogReleaseType);
+    } else if (state.catalogHideUnofficial) {
+      params.set("hide_unofficial", "true");
+    }
 
     const isSearch = state.catalogQuery.trim() !== "";
     let endpoint = "/v1/games";
@@ -510,7 +542,13 @@
         }
       });
 
-      tr.appendChild(el("td", "", g.canonical_title));
+      const titleTd = document.createElement("td");
+      const titleWrap = el("div", "title-cell");
+      titleWrap.appendChild(el("span", "", g.canonical_title));
+      const rtBadge = releaseTypeBadge(g.release_type);
+      if (rtBadge) titleWrap.appendChild(rtBadge);
+      titleTd.appendChild(titleWrap);
+      tr.appendChild(titleTd);
       const sysTd = document.createElement("td");
       sysTd.appendChild(el("code", "", g.system_slug));
       tr.appendChild(sysTd);
@@ -582,6 +620,7 @@
     const meta = el("div", "kv-list");
     const metaRows = [
       ["Canonical ID", String(g.id)],
+      ["Release Type", g.release_type || "unclassified"],
       ["Primary Source", g.source || "—"],
       ["Publisher", g.publisher || "—"],
       ["Players", g.players || "—"],
@@ -801,12 +840,26 @@
       loadCatalog();
     });
 
+    $("catalog-release-type").addEventListener("change", (ev) => {
+      state.catalogReleaseType = ev.target.value;
+      state.catalogOffset = 0;
+      syncCatalogFilterControls();
+      loadCatalog();
+    });
+
+    $("catalog-hide-unofficial").addEventListener("change", (ev) => {
+      state.catalogHideUnofficial = ev.target.checked;
+      state.catalogOffset = 0;
+      loadCatalog();
+    });
+
     $("catalog-clear").addEventListener("click", () => {
       state.catalogQuery = "";
       state.catalogSystem = "";
+      state.catalogReleaseType = "";
+      state.catalogHideUnofficial = true;
       state.catalogOffset = 0;
-      $("catalog-search").value = "";
-      $("catalog-system").value = "";
+      syncCatalogFilterControls();
       loadCatalog();
     });
 
@@ -931,6 +984,7 @@
 
   function boot() {
     initEvents();
+    syncCatalogFilterControls();
     loadHealthAndStats();
     loadSystems();
     if (state.adminKey) {

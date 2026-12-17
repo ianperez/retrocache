@@ -246,7 +246,7 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, batchLookupResponse{Results: results})
 }
 
-func (s *Server) handleListGames(w http.ResponseWriter, r *http.Request) {
+func (s *Server) parseGameListFilter(w http.ResponseWriter, r *http.Request) (storage.GameListFilter, bool) {
 	q := r.URL.Query()
 	systemSlug := strings.TrimSpace(q.Get("system"))
 	if systemSlug != "" && s.systems != nil {
@@ -254,6 +254,28 @@ func (s *Server) handleListGames(w http.ResponseWriter, r *http.Request) {
 			systemSlug = resolved
 		}
 	}
+
+	rawRT := strings.TrimSpace(q.Get("release_type"))
+	relType, validRT := storage.NormalizeReleaseType(rawRT)
+	if !validRT {
+		writeAPIError(w, http.StatusBadRequest, "invalid_release_type",
+			fmt.Sprintf("unknown release_type %q (supported: official, rom_hack, homebrew, unlicensed, prototype, demo, bios)", rawRT), 0)
+		return storage.GameListFilter{}, false
+	}
+
+	return storage.GameListFilter{
+		SystemSlug:     systemSlug,
+		ReleaseType:    relType,
+		HideUnofficial: parseBoolDefault(q.Get("hide_unofficial"), false),
+	}, true
+}
+
+func (s *Server) handleListGames(w http.ResponseWriter, r *http.Request) {
+	filter, ok := s.parseGameListFilter(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
 
 	limit := 25
 	if lStr := q.Get("limit"); lStr != "" {
@@ -275,7 +297,7 @@ func (s *Server) handleListGames(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	items, hasMore, err := s.store.ListGames(r.Context(), systemSlug, limit, offset)
+	items, hasMore, err := s.store.ListGamesFiltered(r.Context(), filter, limit, offset)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
 		return
@@ -296,11 +318,9 @@ func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	systemSlug := q.Get("system")
-	if systemSlug != "" {
-		if resolved, ok := s.systems.ResolveSlug(systemSlug); ok {
-			systemSlug = resolved
-		}
+	filter, ok := s.parseGameListFilter(w, r)
+	if !ok {
+		return
 	}
 
 	limit := 25
@@ -323,7 +343,7 @@ func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	items, hasMore, err := s.store.SearchGames(r.Context(), queryStr, systemSlug, limit, offset)
+	items, hasMore, err := s.store.SearchGamesFiltered(r.Context(), queryStr, filter, limit, offset)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "search_error", err.Error(), 0)
 		return

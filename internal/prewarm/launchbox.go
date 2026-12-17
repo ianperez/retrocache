@@ -46,6 +46,7 @@ type launchBoxGameXML struct {
 	MaxPlayers      string                      `xml:"MaxPlayers"`
 	CommunityRating string                      `xml:"CommunityRating"`
 	Region          string                      `xml:"Region"`
+	ReleaseType     string                      `xml:"ReleaseType"`
 	NestedAltNames  []launchBoxAltNameNestedXML `xml:"GameAlternateName"`
 }
 
@@ -239,6 +240,8 @@ func streamLaunchBoxXML(
 				lbID = &id
 			}
 
+			relType, _ := storage.NormalizeReleaseType(g.ReleaseType)
+
 			in := storage.UpsertGameInput{
 				SystemSlug:     slug,
 				CanonicalTitle: title,
@@ -251,6 +254,7 @@ func streamLaunchBoxXML(
 				Players:        strings.TrimSpace(g.MaxPlayers),
 				Rating:         rating,
 				Region:         strings.ToLower(strings.TrimSpace(g.Region)),
+				ReleaseType:    relType,
 				LaunchBoxID:    lbID,
 				Source:         "launchbox",
 				FetchedAt:      now,

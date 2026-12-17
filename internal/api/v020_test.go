@@ -211,7 +211,33 @@ func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 		t.Fatalf("SVG Content-Disposition = %q, want attachment", recSVG.Header().Get("Content-Disposition"))
 	}
 
-	// 7. Verify server.ui_enabled=false returns 404 on / and /assets/app.js.
+	// 7. Verify release_type & hide_unofficial filtering + precedence + 400 validation on /v1/games and /v1/games/search.
+	if _, err := store.UpsertGame(rootCtx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "Zelda Parallel Worlds",
+		ReleaseType:    storage.ReleaseTypeROMHack,
+		Source:         "launchbox",
+	}); err != nil {
+		t.Fatalf("seed hack: %v", err)
+	}
+	recHide := httptest.NewRecorder()
+	h.ServeHTTP(recHide, httptest.NewRequest(http.MethodGet, "/v1/games?system=snes&hide_unofficial=true", nil))
+	if recHide.Code != http.StatusOK || strings.Contains(recHide.Body.String(), "Zelda Parallel Worlds") {
+		t.Fatalf("hide_unofficial=true leaked hack or failed: code=%d body=%s", recHide.Code, recHide.Body.String())
+	}
+	// Explicit release_type takes precedence over hide_unofficial=true and normalizes "ROM Hack".
+	recRT := httptest.NewRecorder()
+	h.ServeHTTP(recRT, httptest.NewRequest(http.MethodGet, "/v1/games/search?q=Zelda&hide_unofficial=true&release_type=ROM%20Hack", nil))
+	if recRT.Code != http.StatusOK || !strings.Contains(recRT.Body.String(), "Zelda Parallel Worlds") {
+		t.Fatalf("explicit release_type failed precedence/normalization: code=%d body=%s", recRT.Code, recRT.Body.String())
+	}
+	recBadRT := httptest.NewRecorder()
+	h.ServeHTTP(recBadRT, httptest.NewRequest(http.MethodGet, "/v1/games?release_type=bogus", nil))
+	if recBadRT.Code != http.StatusBadRequest || !strings.Contains(recBadRT.Body.String(), "invalid_release_type") {
+		t.Fatalf("invalid release_type status=%d body=%s, want 400 invalid_release_type", recBadRT.Code, recBadRT.Body.String())
+	}
+
+	// 8. Verify server.ui_enabled=false returns 404 on / and /assets/app.js.
 	cfgNoUI := *cfg
 	cfgNoUI.Server.UIEnabled = false
 	srvNoUI := api.NewServer(&cfgNoUI, store, cas, flusher, systems, ssSvc, quota, logger)

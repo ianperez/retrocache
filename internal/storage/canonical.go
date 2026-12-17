@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ianperez/retrocache/internal/config"
 )
@@ -27,10 +28,11 @@ type Game struct {
 	Developer         string           `json:"developer,omitempty"`
 	Publisher         string           `json:"publisher,omitempty"`
 	Genres            []string         `json:"genres"`
-	Players           string           `json:"players,omitempty"`
-	Rating            *float64         `json:"rating,omitempty"`
-	Region            string           `json:"region,omitempty"`
-	ScreenScraperID   *int64           `json:"screenscraper_id,omitempty"`
+	Players           string            `json:"players,omitempty"`
+	Rating            *float64          `json:"rating,omitempty"`
+	Region            string            `json:"region,omitempty"`
+	ReleaseType       string            `json:"release_type,omitempty"`
+	ScreenScraperID   *int64            `json:"screenscraper_id,omitempty"`
 	LaunchBoxID       *int64           `json:"launchbox_id,omitempty"`
 	IGDBID            *int64           `json:"igdb_id,omitempty"`
 	SteamGridDBID     *int64           `json:"steamgriddb_id,omitempty"`
@@ -65,15 +67,18 @@ type UpsertGameInput struct {
 	Players           string
 	Rating            *float64
 	Region            string
+	ReleaseType       string
 	ScreenScraperID   *int64
 	LaunchBoxID       *int64
 	IGDBID            *int64
 	SteamGridDBID     *int64
 	Source            string
 	FetchedAt         int64
-	FieldSources      map[string]string
-	ProviderFetchedAt map[string]int64
-	RomHashes         []RomHash
+	FieldSources           map[string]string
+	ProviderFetchedAt      map[string]int64
+	RomHashes              []RomHash
+	PreserveExistingFields bool
+	MatchFallbackTitles    []string
 }
 
 // LookupQuery specifies parameters for resolving a canonical game locally.
@@ -122,12 +127,40 @@ type StorageStats struct {
 	MediaBytesByCategory  map[string]int64 `json:"media_bytes_by_category"`
 }
 
+const (
+	gameSelectColumns = `
+			id, system_slug, canonical_title, normalized_title,
+			alt_titles_json, description, COALESCE(release_date,''),
+			COALESCE(developer,''), COALESCE(publisher,''), genres_json,
+			COALESCE(players,''), rating, COALESCE(region,''), COALESCE(release_type,''),
+			screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
+			source_priority, field_sources_json, provider_fetched_at, updated_at`
+
+	gameSelectColumnsAliased = `
+			g.id, g.system_slug, g.canonical_title, g.normalized_title,
+			g.alt_titles_json, g.description, COALESCE(g.release_date,''),
+			COALESCE(g.developer,''), COALESCE(g.publisher,''), g.genres_json,
+			COALESCE(g.players,''), g.rating, COALESCE(g.region,''), COALESCE(g.release_type,''),
+			g.screenscraper_id, g.launchbox_id, g.igdb_id, g.steamgriddb_id,
+			g.source_priority, g.field_sources_json, g.provider_fetched_at, g.updated_at`
+)
+
+// GameListFilter filters paginated catalog browse and FTS5 search queries.
+// Non-empty ReleaseType takes precedence over HideUnofficial.
+type GameListFilter struct {
+	SystemSlug     string
+	ReleaseType    string
+	HideUnofficial bool
+}
+
 var (
 	parenTagRe        = regexp.MustCompile(`\s*[\(\[][^\)\]]*[\)\]]`)
 	trailingArticleRe = regexp.MustCompile(`(?i)^(.+?),\s*(the|a|an)(?:\s*$|(\s+-\s+|\s*:\s*)(.*))$`)
 	nonAlnumRe        = regexp.MustCompile(`[^a-z0-9]+`)
 	leadingYearRe     = regexp.MustCompile(`^(\d{4})`)
 	ftsWhitespaceRe   = regexp.MustCompile(`\s+`)
+	cdnHexContentRe   = regexp.MustCompile(`^[0-9a-f]{8}(\.h3|\.app)?$`)
+	cdnVersionedTMDRe = regexp.MustCompile(`^tmd\.\d+$`)
 
 	genericFilenames = map[string]struct{}{
 		"disc1.bin": {}, "disc2.bin": {}, "disc3.bin": {}, "disc4.bin": {},
@@ -136,14 +169,16 @@ var (
 		"game.iso": {}, "game.bin": {}, "game.cue": {}, "game.chd": {},
 		"eboot.pbp": {}, "default.xbe": {}, "default.xex": {},
 		"main.dol": {}, "boot.dol": {}, "rom.bin": {}, "rom.zip": {},
+		"cetk": {}, "tik": {}, "tmd": {},
+		"title.tik": {}, "title.tmd": {}, "title.cert": {},
 	}
 
 	sourceRanks = map[string]int{
 		"screenscraper": 100,
 		"igdb":          90,
-		"esde":          80,
 		"launchbox":     70,
 		"steamgriddb":   60,
+		"esde":          55,
 		"hasheous":      45,
 		"libretro":      40,
 	}
@@ -205,10 +240,17 @@ func NormalizeFilename(name string) string {
 	return strings.ToLower(filepath.Base(s))
 }
 
-// IsGenericFilename returns true for filenames too ambiguous for safe filename-only alias matching.
+// IsGenericFilename returns true for filenames too ambiguous for safe filename-only alias matching,
+// including common disc names and Nintendo 3DS/Wii U NUS/CDN leaf files (cetk, tmd.<ver>, 8-hex content).
 func IsGenericFilename(filename string) bool {
-	_, ok := genericFilenames[NormalizeFilename(filename)]
-	return ok
+	base := NormalizeFilename(filename)
+	if base == "" {
+		return false
+	}
+	if _, ok := genericFilenames[base]; ok {
+		return true
+	}
+	return cdnVersionedTMDRe.MatchString(base) || cdnHexContentRe.MatchString(base)
 }
 
 // NormalizeTitle strips No-Intro/Redump region & revision tags, reorders anchored trailing
@@ -234,8 +276,10 @@ func NormalizeTitle(title string) string {
 }
 
 // BuildSafeFTSQuery converts raw user search text into a safe FTS5 MATCH query
-// by tokenizing, double-quoting each token (escaping internal quotes), and applying
-// prefix matching on the last token. Prevents FTS5 syntax errors on -, :, (), AND/OR/NOT.
+// by tokenizing, dropping punctuation-only tokens (which tokenize to empty phrases and evaluate
+// FALSE under explicit AND in SQLite FTS5), double-quoting each token (escaping internal quotes),
+// and scoring the final token as ("tok" OR "tok"*) so exact word matches strongly outrank
+// prefix-only matches while preserving search-as-you-type responsiveness.
 func BuildSafeFTSQuery(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -245,7 +289,7 @@ func BuildSafeFTSQuery(raw string) string {
 	tokens := make([]string, 0, len(parts))
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
-		if p == "" {
+		if p == "" || !containsLetterOrDigit(p) {
 			continue
 		}
 		escaped := strings.ReplaceAll(p, `"`, `""`)
@@ -254,9 +298,18 @@ func BuildSafeFTSQuery(raw string) string {
 	if len(tokens) == 0 {
 		return ""
 	}
-	// Enable prefix matching on the final token for responsive search-as-you-type.
-	tokens[len(tokens)-1] = tokens[len(tokens)-1] + "*"
-	return strings.Join(tokens, " ")
+	last := tokens[len(tokens)-1]
+	tokens[len(tokens)-1] = `(` + last + ` OR ` + last + `*)`
+	return strings.Join(tokens, " AND ")
+}
+
+func containsLetterOrDigit(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsImmutable evaluates the classic-game immutability policy dynamically at read time.
@@ -331,6 +384,13 @@ func EnsureSystemTx(ctx context.Context, tx *sql.Tx, slug, displayName string, s
 // UpsertGame deterministically matches and merges a canonical game record and its ROM hashes.
 // Never uses INSERT OR REPLACE so child rom_hashes and game IDs remain intact.
 func (s *Store) UpsertGame(ctx context.Context, in UpsertGameInput) (int64, error) {
+	id, _, err := s.UpsertGameWithStatus(ctx, in)
+	return id, err
+}
+
+// UpsertGameWithStatus behaves identically to UpsertGame and also reports whether a new
+// canonical game row was created (true) or matched/merged with an existing row (false).
+func (s *Store) UpsertGameWithStatus(ctx context.Context, in UpsertGameInput) (int64, bool, error) {
 	now := time.Now().UTC().Unix()
 	if in.FetchedAt == 0 {
 		in.FetchedAt = now
@@ -341,45 +401,51 @@ func (s *Store) UpsertGame(ctx context.Context, in UpsertGameInput) (int64, erro
 
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	slug, err := EnsureSystemTx(ctx, tx, in.SystemSlug, in.SystemDisplayName, in.ScreenScraperSysID)
 	if err != nil {
-		return 0, fmt.Errorf("ensure system: %w", err)
+		return 0, false, fmt.Errorf("ensure system: %w", err)
 	}
 	in.SystemSlug = slug
 
 	normTitle := NormalizeTitle(in.CanonicalTitle)
 	existing, err := findExistingGameTx(ctx, tx, in, normTitle)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
-	var gameID int64
-	targetSlug := in.SystemSlug
+	var (
+		gameID     int64
+		created    bool
+		targetSlug = in.SystemSlug
+	)
 	if existing == nil {
 		gameID, err = insertGameTx(ctx, tx, in, normTitle, now)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
+		created = true
 	} else {
 		gameID = existing.ID
 		targetSlug = existing.SystemSlug
-		if err := mergeAndUpdateGameTx(ctx, tx, existing, in, normTitle, now); err != nil {
-			return 0, err
+		if !in.PreserveExistingFields {
+			if err := mergeAndUpdateGameTx(ctx, tx, existing, in, normTitle, now); err != nil {
+				return 0, false, err
+			}
 		}
 	}
 
 	if err := insertRomHashesTx(ctx, tx, gameID, targetSlug, in.Source, in.RomHashes); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return gameID, nil
+	return gameID, created, nil
 }
 
 func findExistingGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle string) (*Game, error) {
@@ -450,11 +516,323 @@ func findExistingGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, nor
 		}
 	}
 
-	// 3. Normalized title within the same system.
+	inRT, _ := NormalizeReleaseType(in.ReleaseType)
+
+	// 3. Normalized title within the same system (filtered for external-ID & release_type safety).
 	if normTitle != "" {
-		return getGameWhereTx(ctx, tx, `WHERE system_slug = ? AND normalized_title = ? LIMIT 1`, in.SystemSlug, normTitle)
+		g, err := findByTitleTx(ctx, tx, in, normTitle, inRT)
+		if err != nil || g != nil {
+			return g, err
+		}
+
+		// 4a. Indexed alternate titles on the same system (strictly unambiguous single match).
+		g, err = findByAltTitleTx(ctx, tx, in, normTitle, inRT)
+		if err != nil || g != nil {
+			return g, err
+		}
+	}
+
+	// 4a-fallback. Transient match-only fallback titles (e.g. ES-DE ROM filename stem when
+	// gamelist <name> dropped a publisher prefix or is CJK-only), deduplicated against normTitle.
+	if len(in.MatchFallbackTitles) > 0 {
+		seen := map[string]struct{}{"": {}, normTitle: {}}
+		for _, rawHint := range in.MatchFallbackTitles {
+			hintNorm := NormalizeTitle(rawHint)
+			if _, dup := seen[hintNorm]; dup {
+				continue
+			}
+			seen[hintNorm] = struct{}{}
+			g, err := findByTitleTx(ctx, tx, in, hintNorm, inRT)
+			if err != nil || g != nil {
+				return g, err
+			}
+			g, err = findByAltTitleTx(ctx, tx, in, hintNorm, inRT)
+			if err != nil || g != nil {
+				return g, err
+			}
+		}
+	}
+
+	// 4b. Reverse-direction match for live/curated upserts carrying AltTitles when a libretro-only
+	// regional stub already exists in games.
+	if len(in.AltTitles) > 0 && !strings.EqualFold(in.Source, "libretro") {
+		if g, err := findLibretroStubByIncomingAltTitlesTx(ctx, tx, in, inRT); err != nil || g != nil {
+			return g, err
+		}
 	}
 	return nil, nil
+}
+
+func hasConflictingProviderID(cand *Game, in UpsertGameInput) bool {
+	if cand == nil {
+		return false
+	}
+	if in.ScreenScraperID != nil && *in.ScreenScraperID > 0 && cand.ScreenScraperID != nil && *cand.ScreenScraperID > 0 && *cand.ScreenScraperID != *in.ScreenScraperID {
+		return true
+	}
+	if in.LaunchBoxID != nil && *in.LaunchBoxID > 0 && cand.LaunchBoxID != nil && *cand.LaunchBoxID > 0 && *cand.LaunchBoxID != *in.LaunchBoxID {
+		return true
+	}
+	if in.IGDBID != nil && *in.IGDBID > 0 && cand.IGDBID != nil && *cand.IGDBID > 0 && *cand.IGDBID != *in.IGDBID {
+		return true
+	}
+	if in.SteamGridDBID != nil && *in.SteamGridDBID > 0 && cand.SteamGridDBID != nil && *cand.SteamGridDBID > 0 && *cand.SteamGridDBID != *in.SteamGridDBID {
+		return true
+	}
+	return false
+}
+
+func isReleaseTypeCompatibleForTitleMerge(cand *Game, in UpsertGameInput, inRT string, viaAltTitle bool) bool {
+	if cand == nil {
+		return false
+	}
+	candRT := strings.ToLower(strings.TrimSpace(cand.ReleaseType))
+	inRT = strings.ToLower(strings.TrimSpace(inRT))
+	inIsLibretro := strings.EqualFold(in.Source, "libretro")
+	candRTFromLibretro := strings.EqualFold(cand.FieldSources["release_type"], "libretro")
+
+	if inIsLibretro {
+		switch {
+		case isDistinctUnofficialType(inRT):
+			// Never fold hacks, homebrew, pirates/unlicensed, or BIOS into official or untagged retail titles.
+			if candRT == ReleaseTypeOfficial {
+				return false
+			}
+			if candRT == "" && InferReleaseTypeFromTitle(cand.CanonicalTitle) == "" {
+				return false
+			}
+			if candRT == inRT {
+				return true
+			}
+			// Allow libretro homebrew <-> authoritative unlicensed (and vice versa) on both direct
+			// and alt-title matches (No-Intro "(Aftermarket) (Unl)" vs LaunchBox "Unlicensed"),
+			// while keeping rom_hack, bios, and libretro-vs-libretro cross-classes strictly isolated.
+			if !candRTFromLibretro && isHomebrewOrUnlicensed(inRT) && isHomebrewOrUnlicensed(candRT) {
+				return true
+			}
+			return false
+		case isPreReleaseType(inRT):
+			// Pre-release DAT clones (Beta/Proto/Demo/Sample) may attach to matching pre-release, official, or untagged retail.
+			return candRT == inRT || candRT == ReleaseTypeOfficial || candRT == ""
+		default:
+			// Untagged retail libretro dump:
+			// Compatible with official, untagged, or libretro-only pre-release (prototype/demo) for retail recovery.
+			if candRT == ReleaseTypeOfficial || candRT == "" {
+				return true
+			}
+			if isPreReleaseType(candRT) && candRTFromLibretro {
+				return true
+			}
+			// Never merge untagged retail into a libretro-only hack/homebrew/unlicensed/bios row.
+			if isDistinctUnofficialType(candRT) && candRTFromLibretro {
+				return false
+			}
+			// On direct title match, allow fallback onto an authoritative rom_hack lacking
+			// parenthetical disambiguators (e.g. LaunchBox "Kaizo Mario World" + untagged
+			// "Kaizo Mario World (USA)"), while blocking retail dumps from attaching to homebrew
+			// or disambiguated unofficial rows like "Batman (Steve Winkler)".
+			return !viaAltTitle && !candRTFromLibretro &&
+				candRT == ReleaseTypeROMHack &&
+				!parenTagRe.MatchString(cand.CanonicalTitle)
+		}
+	}
+
+	// Authoritative / non-libretro sources (launchbox, igdb, screenscraper, esde, steamgriddb, hasheous):
+	switch {
+	case isDistinctUnofficialType(inRT):
+		if candRT == inRT {
+			return true
+		}
+		// Order-independent counterpart: allow authoritative unlicensed/homebrew to merge onto
+		// an existing libretro-only homebrew/unlicensed stub without relaxing LaunchBox-vs-LaunchBox isolation.
+		return candRTFromLibretro && isHomebrewOrUnlicensed(inRT) && isHomebrewOrUnlicensed(candRT)
+	case isPreReleaseType(inRT):
+		return candRT == inRT
+	case inRT == ReleaseTypeOfficial:
+		if candRT == ReleaseTypeOfficial || candRT == "" {
+			return true
+		}
+		return isPreReleaseType(candRT) && candRTFromLibretro
+	default:
+		// Untagged non-libretro source (e.g. esde, hasheous, steamgriddb, untagged launchbox).
+		if candRT == ReleaseTypeOfficial || candRT == "" {
+			return true
+		}
+		if isPreReleaseType(candRT) && candRTFromLibretro {
+			return true
+		}
+		// Media-only ES-DE imports may attach local artwork/hashes to an existing unofficial game
+		// without modifying its metadata.
+		return in.PreserveExistingFields && !viaAltTitle
+	}
+}
+
+func titleCandidateScore(cand *Game, in UpsertGameInput, inRT string) int {
+	candRT := strings.ToLower(strings.TrimSpace(cand.ReleaseType))
+	inRT = strings.ToLower(strings.TrimSpace(inRT))
+	candRTFromLibretro := strings.EqualFold(cand.FieldSources["release_type"], "libretro")
+
+	switch {
+	case inRT != "" && candRT == inRT:
+		return 100
+	case candRT == ReleaseTypeOfficial:
+		return 80
+	case candRT == "":
+		return 60
+	case isPreReleaseType(candRT) && candRTFromLibretro:
+		return 40
+	default:
+		return 20
+	}
+}
+
+func selectTitleCandidate(cands []*Game, in UpsertGameInput, inRT string) *Game {
+	var best *Game
+	bestScore := -1
+	bestRank := -1
+	for _, c := range cands {
+		if hasConflictingProviderID(c, in) {
+			continue
+		}
+		if !isReleaseTypeCompatibleForTitleMerge(c, in, inRT, false) {
+			continue
+		}
+		sc := titleCandidateScore(c, in, inRT)
+		rk := sourceRank(c.SourcePriority)
+		if best == nil || sc > bestScore || (sc == bestScore && rk > bestRank) || (sc == bestScore && rk == bestRank && c.ID < best.ID) {
+			best = c
+			bestScore = sc
+			bestRank = rk
+		}
+	}
+	return best
+}
+
+func listGamesWhereTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]*Game, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Game
+	for rows.Next() {
+		g, err := scanGameRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+func findByTitleTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle, inRT string) (*Game, error) {
+	cands, err := listGamesWhereTx(ctx, tx, `SELECT`+gameSelectColumns+` FROM games WHERE system_slug = ? AND normalized_title = ? ORDER BY id ASC`, in.SystemSlug, normTitle)
+	if err != nil || len(cands) == 0 {
+		return nil, err
+	}
+	return selectTitleCandidate(cands, in, inRT), nil
+}
+
+func findByAltTitleTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle, inRT string) (*Game, error) {
+	cands, err := listGamesWhereTx(ctx, tx, `
+		SELECT DISTINCT`+gameSelectColumnsAliased+`
+		FROM game_alt_titles a
+		JOIN games g ON g.id = a.game_id
+		WHERE a.system_slug = ? AND a.normalized_title = ?
+		ORDER BY g.id ASC
+	`, in.SystemSlug, normTitle)
+	if err != nil || len(cands) == 0 {
+		return nil, err
+	}
+	var compat []*Game
+	for _, c := range cands {
+		if hasConflictingProviderID(c, in) {
+			continue
+		}
+		if !isReleaseTypeCompatibleForTitleMerge(c, in, inRT, true) {
+			continue
+		}
+		compat = append(compat, c)
+	}
+	if len(compat) == 1 {
+		return compat[0], nil
+	}
+	return nil, nil
+}
+
+func findLibretroStubByIncomingAltTitlesTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, inRT string) (*Game, error) {
+	seen := make(map[string]struct{}, len(in.AltTitles))
+	normAlts := make([]string, 0, len(in.AltTitles))
+	for _, a := range in.AltTitles {
+		nt := NormalizeTitle(a)
+		if nt == "" {
+			continue
+		}
+		if _, dup := seen[nt]; dup {
+			continue
+		}
+		seen[nt] = struct{}{}
+		normAlts = append(normAlts, nt)
+	}
+	if len(normAlts) == 0 {
+		return nil, nil
+	}
+
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(normAlts)), ",")
+	args := make([]any, 0, len(normAlts)+1)
+	args = append(args, in.SystemSlug)
+	for _, nt := range normAlts {
+		args = append(args, nt)
+	}
+
+	cands, err := listGamesWhereTx(ctx, tx, `
+		SELECT`+gameSelectColumns+`
+		FROM games
+		WHERE system_slug = ?
+		  AND LOWER(source_priority) = 'libretro'
+		  AND screenscraper_id IS NULL
+		  AND launchbox_id IS NULL
+		  AND igdb_id IS NULL
+		  AND steamgriddb_id IS NULL
+		  AND normalized_title IN (`+placeholders+`)
+		ORDER BY id ASC
+	`, args...)
+	if err != nil || len(cands) == 0 {
+		return nil, err
+	}
+	var compat []*Game
+	for _, c := range cands {
+		if hasConflictingProviderID(c, in) {
+			continue
+		}
+		if !isReleaseTypeCompatibleForTitleMerge(c, in, inRT, true) {
+			continue
+		}
+		compat = append(compat, c)
+	}
+	if len(compat) == 1 {
+		return compat[0], nil
+	}
+	return nil, nil
+}
+
+func syncGameAltTitlesTx(ctx context.Context, tx *sql.Tx, gameID int64, systemSlug string, altTitles []string) error {
+	if gameID <= 0 || systemSlug == "" || len(altTitles) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO game_alt_titles (game_id, system_slug, normalized_title) VALUES (?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, a := range altTitles {
+		if nt := NormalizeTitle(a); nt != "" {
+			if _, err := stmt.ExecContext(ctx, gameID, systemSlug, nt); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func insertGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle string, now int64) (int64, error) {
@@ -481,6 +859,8 @@ func insertGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle
 			fieldSources[name] = fieldSrc(name)
 		}
 	}
+	inRT, _ := NormalizeReleaseType(in.ReleaseType)
+
 	recordField("canonical_title", in.CanonicalTitle)
 	recordField("description", in.Description)
 	recordField("release_date", in.ReleaseDate)
@@ -488,6 +868,11 @@ func insertGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle
 	recordField("publisher", in.Publisher)
 	recordField("players", in.Players)
 	recordField("region", in.Region)
+	if inRT != "" {
+		recordField("release_type", inRT)
+	} else {
+		delete(fieldSources, "release_type")
+	}
 	if len(genres) > 0 {
 		fieldSources["genres"] = fieldSrc("genres")
 	}
@@ -525,21 +910,30 @@ func insertGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO games (
 			system_slug, canonical_title, normalized_title, alt_titles_json, alt_titles_text,
-			description, release_date, developer, publisher, genres_json, players, rating, region,
+			description, release_date, developer, publisher, genres_json, players, rating, region, release_type,
 			screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
 			source_priority, field_sources_json, provider_fetched_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		in.SystemSlug, in.CanonicalTitle, normTitle, string(altJSON), altText,
 		in.Description, nullStr(in.ReleaseDate), nullStr(in.Developer), nullStr(in.Publisher),
-		string(genresJSON), nullStr(in.Players), in.Rating, nullStr(in.Region),
+		string(genresJSON), nullStr(in.Players), in.Rating, nullStr(in.Region), inRT,
 		in.ScreenScraperID, in.LaunchBoxID, in.IGDBID, in.SteamGridDBID,
 		in.Source, string(fsJSON), string(pfJSON), now,
 	)
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	gameID, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if len(altTitles) > 0 {
+		if err := syncGameAltTitlesTx(ctx, tx, gameID, in.SystemSlug, altTitles); err != nil {
+			return 0, err
+		}
+	}
+	return gameID, nil
 }
 
 func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertGameInput, normTitle string, now int64) error {
@@ -576,11 +970,53 @@ func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertG
 		return sourceRank(inFieldSource(field)) >= sourceRank(cur.FieldSources[field])
 	}
 
-	if shouldReplace("canonical_title", cur.CanonicalTitle, in.CanonicalTitle) {
+	inRT, _ := NormalizeReleaseType(in.ReleaseType)
+	prevTitle := cur.CanonicalTitle
+	prevTitleSrc := cur.FieldSources["canonical_title"]
+
+	// Guard equal-rank libretro canonical_title overwrites so an untagged retail title
+	// is never replaced by a sibling (Sample)/(Beta)/(Proto)/(bootleg) DAT dump.
+	allowTitleReplace := true
+	if strings.EqualFold(inFieldSource("canonical_title"), "libretro") &&
+		prevTitle != "" &&
+		(sourceRank(prevTitleSrc) == sourceRank("libretro") || cur.ReleaseType == ReleaseTypeOfficial) &&
+		InferReleaseTypeFromTitle(prevTitle) == "" &&
+		(inRT != "" || InferReleaseTypeFromTitle(in.CanonicalTitle) != "") {
+		allowTitleReplace = false
+	}
+
+	if allowTitleReplace && shouldReplace("canonical_title", cur.CanonicalTitle, in.CanonicalTitle) {
 		cur.CanonicalTitle = in.CanonicalTitle
 		cur.FieldSources["canonical_title"] = inFieldSource("canonical_title")
 	}
 	cur.NormalizedTitle = NormalizeTitle(cur.CanonicalTitle)
+
+	// Merge release_type with order-independent DAT protection:
+	// - Never let libretro downgrade an official game.
+	// - Never let libretro taint an untagged retail game (evaluated against pre-mutation prevTitle).
+	// - When an untagged retail libretro dump arrives later, clear a stale libretro-only unofficial tag.
+	if inRT != "" {
+		rtSrc := inFieldSource("release_type")
+		blocked := false
+		if strings.EqualFold(rtSrc, "libretro") {
+			if cur.ReleaseType == ReleaseTypeOfficial {
+				blocked = true
+			} else if cur.ReleaseType == "" && prevTitle != "" && InferReleaseTypeFromTitle(prevTitle) == "" {
+				blocked = true
+			}
+		}
+		if !blocked && shouldReplace("release_type", cur.ReleaseType, inRT) {
+			cur.ReleaseType = inRT
+			cur.FieldSources["release_type"] = rtSrc
+		}
+	} else if strings.EqualFold(in.Source, "libretro") &&
+		strings.TrimSpace(in.CanonicalTitle) != "" &&
+		InferReleaseTypeFromTitle(in.CanonicalTitle) == "" &&
+		strings.EqualFold(cur.FieldSources["release_type"], "libretro") &&
+		isPreReleaseType(cur.ReleaseType) {
+		cur.ReleaseType = ""
+		delete(cur.FieldSources, "release_type")
+	}
 	if shouldReplace("description", cur.Description, in.Description) {
 		cur.Description = in.Description
 		cur.FieldSources["description"] = inFieldSource("description")
@@ -613,10 +1049,12 @@ func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertG
 		cur.Rating = in.Rating
 		cur.FieldSources["rating"] = inFieldSource("rating")
 	}
+	altTitlesGrew := false
 	if len(in.AltTitles) > 0 {
 		mergedAlts := dedupeStrings(append(cur.AltTitles, in.AltTitles...))
 		if len(mergedAlts) > len(cur.AltTitles) {
 			cur.AltTitles = mergedAlts
+			altTitlesGrew = true
 			altSrc := inFieldSource("alt_titles")
 			// If new alt titles come from a restricted source (or alt_titles was unattributed),
 			// attribute alt_titles to the new source so safe snapshot exports never leak restricted titles.
@@ -718,18 +1156,24 @@ func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertG
 		UPDATE games SET
 			canonical_title = ?, normalized_title = ?, alt_titles_json = ?, alt_titles_text = ?,
 			description = ?, release_date = ?, developer = ?, publisher = ?, genres_json = ?,
-			players = ?, rating = ?, region = ?,
+			players = ?, rating = ?, region = ?, release_type = ?,
 			screenscraper_id = ?, launchbox_id = ?, igdb_id = ?, steamgriddb_id = ?,
 			source_priority = ?, field_sources_json = ?, provider_fetched_at = ?, updated_at = ?
 		WHERE id = ?
 	`,
 		cur.CanonicalTitle, cur.NormalizedTitle, string(altJSON), altText,
 		cur.Description, nullStr(cur.ReleaseDate), nullStr(cur.Developer), nullStr(cur.Publisher),
-		string(genresJSON), nullStr(cur.Players), cur.Rating, nullStr(cur.Region),
+		string(genresJSON), nullStr(cur.Players), cur.Rating, nullStr(cur.Region), cur.ReleaseType,
 		cur.ScreenScraperID, cur.LaunchBoxID, cur.IGDBID, cur.SteamGridDBID,
 		cur.SourcePriority, string(fsJSON), string(pfJSON), now, cur.ID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if altTitlesGrew {
+		return syncGameAltTitlesTx(ctx, tx, cur.ID, cur.SystemSlug, cur.AltTitles)
+	}
+	return nil
 }
 
 func insertRomHashesTx(ctx context.Context, tx *sql.Tx, gameID int64, systemSlug, defaultSource string, hashes []RomHash) error {
@@ -985,6 +1429,14 @@ func (s *Store) ListGameRomHashes(ctx context.Context, gameID int64) ([]RomHash,
 
 // SearchGames performs sanitized FTS5 ranked search with pagination.
 func (s *Store) SearchGames(ctx context.Context, rawQuery, systemSlug string, limit, offset int) ([]Game, bool, error) {
+	return s.SearchGamesFiltered(ctx, rawQuery, GameListFilter{SystemSlug: systemSlug}, limit, offset)
+}
+
+// SearchGamesFiltered performs weighted FTS5 ranked search with optional system and release_type filtering.
+// Weights canonical_title (10.0) > alt_titles_text (5.0) > description (1.0) and applies multiplicative
+// damping (0.65x + 0.5) to unofficial releases so official titles naturally outrank ROM hacks while
+// exact hack queries still rank at the top.
+func (s *Store) SearchGamesFiltered(ctx context.Context, rawQuery string, filter GameListFilter, limit, offset int) ([]Game, bool, error) {
 	if limit < 1 {
 		limit = 25
 	}
@@ -1001,41 +1453,66 @@ func (s *Store) SearchGames(ctx context.Context, rawQuery, systemSlug string, li
 
 	probeLimit := limit + 1
 	var (
-		rows *sql.Rows
-		err  error
+		sb   strings.Builder
+		args []any
 	)
-	sys := strings.ToLower(strings.TrimSpace(systemSlug))
-	if sys != "" {
-		rows, err = s.readDB.QueryContext(ctx, `
-			SELECT
-				g.id, g.system_slug, g.canonical_title, g.normalized_title,
-				g.alt_titles_json, g.description, COALESCE(g.release_date,''),
-				COALESCE(g.developer,''), COALESCE(g.publisher,''), g.genres_json,
-				COALESCE(g.players,''), g.rating, COALESCE(g.region,''),
-				g.screenscraper_id, g.launchbox_id, g.igdb_id, g.steamgriddb_id,
-				g.source_priority, g.field_sources_json, g.provider_fetched_at, g.updated_at
-			FROM games_fts f
-			JOIN games g ON g.id = f.rowid
-			WHERE games_fts MATCH ? AND g.system_slug = ?
-			ORDER BY bm25(games_fts)
-			LIMIT ? OFFSET ?
-		`, ftsQuery, sys, probeLimit, offset)
-	} else {
-		rows, err = s.readDB.QueryContext(ctx, `
-			SELECT
-				g.id, g.system_slug, g.canonical_title, g.normalized_title,
-				g.alt_titles_json, g.description, COALESCE(g.release_date,''),
-				COALESCE(g.developer,''), COALESCE(g.publisher,''), g.genres_json,
-				COALESCE(g.players,''), g.rating, COALESCE(g.region,''),
-				g.screenscraper_id, g.launchbox_id, g.igdb_id, g.steamgriddb_id,
-				g.source_priority, g.field_sources_json, g.provider_fetched_at, g.updated_at
-			FROM games_fts f
-			JOIN games g ON g.id = f.rowid
-			WHERE games_fts MATCH ?
-			ORDER BY bm25(games_fts)
-			LIMIT ? OFFSET ?
-		`, ftsQuery, probeLimit, offset)
+	sb.WriteString(`SELECT`)
+	sb.WriteString(gameSelectColumnsAliased)
+	sb.WriteString(`
+		FROM games_fts
+		JOIN games g ON g.id = games_fts.rowid
+		WHERE games_fts MATCH ?`)
+	args = append(args, ftsQuery)
+
+	if sys := strings.ToLower(strings.TrimSpace(filter.SystemSlug)); sys != "" {
+		sb.WriteString(` AND g.system_slug = ?`)
+		args = append(args, sys)
 	}
+	if rt, ok := NormalizeReleaseType(filter.ReleaseType); ok && rt != "" {
+		sb.WriteString(` AND g.release_type = ?`)
+		args = append(args, rt)
+	} else if filter.HideUnofficial {
+		sb.WriteString(` AND g.release_type NOT IN ('rom_hack', 'homebrew', 'unlicensed', 'prototype', 'demo', 'bios')`)
+	}
+
+	normQuery := NormalizeTitle(rawQuery)
+	const richnessExpr = `(
+				(CASE WHEN g.description != '' THEN 1 ELSE 0 END)
+				+ (CASE WHEN COALESCE(g.release_date, '') != '' THEN 1 ELSE 0 END)
+				+ (CASE WHEN COALESCE(g.developer, '') != '' OR COALESCE(g.publisher, '') != '' THEN 1 ELSE 0 END)
+				+ (CASE WHEN g.genres_json != '' AND g.genres_json != '[]' THEN 1 ELSE 0 END)
+			)`
+
+	const clampedRatingExpr = `MIN(MAX(COALESCE(g.rating, 0.0), 0.0), 1.0)`
+
+	sb.WriteString(`
+		ORDER BY (
+			bm25(games_fts, 10.0, 5.0, 1.0) *
+			CASE
+				WHEN g.release_type IN ('rom_hack', 'homebrew', 'unlicensed', 'prototype', 'demo', 'bios') THEN 0.65
+				WHEN g.release_type = 'official' THEN 1.15 + 0.05 * ` + richnessExpr + ` + 0.20 * ` + clampedRatingExpr + `
+				ELSE 0.70 + 0.075 * ` + richnessExpr + `
+			END`)
+	if normQuery != "" {
+		sb.WriteString(`
+			+ CASE WHEN g.normalized_title = ? THEN
+				CASE
+					WHEN g.release_type = 'official' THEN -15.0
+					WHEN g.release_type IN ('rom_hack', 'homebrew', 'unlicensed', 'prototype', 'demo', 'bios') THEN 0.0
+					WHEN g.description != '' OR COALESCE(g.release_date, '') != '' OR COALESCE(g.developer, '') != '' OR COALESCE(g.publisher, '') != '' THEN -8.0
+					ELSE 0.0
+				END
+			ELSE 0.0 END`)
+		args = append(args, normQuery)
+	}
+	sb.WriteString(`
+			+ CASE WHEN g.release_type IN ('rom_hack', 'homebrew', 'unlicensed', 'prototype', 'demo', 'bios')
+				THEN 0.5 ELSE 0.0 END
+		) ASC, ` + clampedRatingExpr + ` DESC, g.id ASC
+		LIMIT ? OFFSET ?`)
+	args = append(args, probeLimit, offset)
+
+	rows, err := s.readDB.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1064,8 +1541,14 @@ func (s *Store) SearchGames(ctx context.Context, rawQuery, systemSlug string, li
 }
 
 // ListGames returns a paginated alphabetical list of canonical games, optionally filtered by systemSlug.
-// Uses idx_games_title_nocase / idx_games_system_title_nocase to avoid temp B-tree sorts on large catalogs.
 func (s *Store) ListGames(ctx context.Context, systemSlug string, limit, offset int) ([]Game, bool, error) {
+	return s.ListGamesFiltered(ctx, GameListFilter{SystemSlug: systemSlug}, limit, offset)
+}
+
+// ListGamesFiltered returns a paginated alphabetical list of canonical games backed by covering
+// SQLite indexes (idx_games_title_nocase, idx_games_system_title_nocase,
+// idx_games_release_type_title, idx_games_system_release_type_title).
+func (s *Store) ListGamesFiltered(ctx context.Context, filter GameListFilter, limit, offset int) ([]Game, bool, error) {
 	if limit <= 0 {
 		limit = 25
 	}
@@ -1078,37 +1561,32 @@ func (s *Store) ListGames(ctx context.Context, systemSlug string, limit, offset 
 	probeLimit := limit + 1
 
 	var (
-		rows *sql.Rows
-		err  error
+		sb    strings.Builder
+		where []string
+		args  []any
 	)
-	if sys := strings.ToLower(strings.TrimSpace(systemSlug)); sys != "" {
-		rows, err = s.readDB.QueryContext(ctx, `
-			SELECT
-				id, system_slug, canonical_title, normalized_title,
-				alt_titles_json, description, COALESCE(release_date,''),
-				COALESCE(developer,''), COALESCE(publisher,''), genres_json,
-				COALESCE(players,''), rating, COALESCE(region,''),
-				screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
-				source_priority, field_sources_json, provider_fetched_at, updated_at
-			FROM games
-			WHERE system_slug = ?
-			ORDER BY canonical_title COLLATE NOCASE ASC, id ASC
-			LIMIT ? OFFSET ?
-		`, sys, probeLimit, offset)
-	} else {
-		rows, err = s.readDB.QueryContext(ctx, `
-			SELECT
-				id, system_slug, canonical_title, normalized_title,
-				alt_titles_json, description, COALESCE(release_date,''),
-				COALESCE(developer,''), COALESCE(publisher,''), genres_json,
-				COALESCE(players,''), rating, COALESCE(region,''),
-				screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
-				source_priority, field_sources_json, provider_fetched_at, updated_at
-			FROM games
-			ORDER BY canonical_title COLLATE NOCASE ASC, id ASC
-			LIMIT ? OFFSET ?
-		`, probeLimit, offset)
+	if sys := strings.ToLower(strings.TrimSpace(filter.SystemSlug)); sys != "" {
+		where = append(where, `system_slug = ?`)
+		args = append(args, sys)
 	}
+	if rt, ok := NormalizeReleaseType(filter.ReleaseType); ok && rt != "" {
+		where = append(where, `release_type = ?`)
+		args = append(args, rt)
+	} else if filter.HideUnofficial {
+		where = append(where, `release_type NOT IN ('rom_hack', 'homebrew', 'unlicensed', 'prototype', 'demo', 'bios')`)
+	}
+
+	sb.WriteString(`SELECT`)
+	sb.WriteString(gameSelectColumns)
+	sb.WriteString(` FROM games`)
+	if len(where) > 0 {
+		sb.WriteString(` WHERE `)
+		sb.WriteString(strings.Join(where, ` AND `))
+	}
+	sb.WriteString(` ORDER BY canonical_title COLLATE NOCASE ASC, id ASC LIMIT ? OFFSET ?`)
+	args = append(args, probeLimit, offset)
+
+	rows, err := s.readDB.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1242,15 +1720,7 @@ func getGameWhereTx(ctx context.Context, tx *sql.Tx, whereClause string, args ..
 }
 
 func getGameWhereQ(ctx context.Context, qer sqlQueryer, whereClause string, args ...any) (*Game, error) {
-	query := `
-		SELECT
-			id, system_slug, canonical_title, normalized_title,
-			alt_titles_json, description, COALESCE(release_date,''),
-			COALESCE(developer,''), COALESCE(publisher,''), genres_json,
-			COALESCE(players,''), rating, COALESCE(region,''),
-			screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
-			source_priority, field_sources_json, provider_fetched_at, updated_at
-		FROM games ` + whereClause
+	query := `SELECT` + gameSelectColumns + ` FROM games ` + whereClause
 
 	rows, err := qer.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -1280,7 +1750,7 @@ func scanGameRows(rows *sql.Rows) (*Game, error) {
 		&g.ID, &g.SystemSlug, &g.CanonicalTitle, &g.NormalizedTitle,
 		&altJSON, &g.Description, &g.ReleaseDate,
 		&g.Developer, &g.Publisher, &genresJSON,
-		&g.Players, &rating, &g.Region,
+		&g.Players, &rating, &g.Region, &g.ReleaseType,
 		&ssID, &lbID, &igdbID, &sgdbID,
 		&g.SourcePriority, &fsJSON, &pfJSON, &g.UpdatedAt,
 	); err != nil {

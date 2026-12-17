@@ -27,12 +27,13 @@ const DefaultMaxHashBytes int64 = 128 << 20
 
 // ESDEOptions configures local ES-DE or Skyscraper cache ingestion.
 type ESDEOptions struct {
-	ESDEDir      string
-	RomsDir      string
-	SystemSlug   string // Optional single-system filter
-	Format       string // "esde" (default) | "skyscraper"
-	ImportMedia  bool
-	MaxHashBytes int64 // 0 = no limit (hash all files)
+	ESDEDir        string
+	RomsDir        string
+	SystemSlug     string // Optional single-system filter
+	Format         string // "esde" (default) | "skyscraper"
+	ImportMedia    bool
+	ImportMetadata bool  // Opt-in: false by default (ES-DE gamelist.xml carries no scraping provenance)
+	MaxHashBytes   int64 // 0 = no limit (hash all files)
 }
 
 var esdeMediaFolders = []string{
@@ -233,26 +234,45 @@ func importESDELayout(
 				}
 			}
 
-			in := storage.UpsertGameInput{
-				SystemSlug:     slug,
-				CanonicalTitle: title,
-				Description:    strings.TrimSpace(g.Desc),
-				ReleaseDate:    parseESDEDate(g.ReleaseDate),
-				Developer:      strings.TrimSpace(g.Developer),
-				Publisher:      strings.TrimSpace(g.Publisher),
-				Genres:         genres,
-				Players:        strings.TrimSpace(g.Players),
-				Rating:         rating,
-				Source:         "esde",
-				FetchedAt:      now,
-				RomHashes:      []storage.RomHash{rh},
+			relType := storage.InferReleaseTypeFromTitle(title)
+			if relType == "" {
+				relType = storage.InferReleaseTypeFromTitle(romStem)
 			}
 
-			gid, err := store.UpsertGame(ctx, in)
+			var fallbackTitles []string
+			if romStem != "" && !strings.EqualFold(romStem, title) && !storage.IsGenericFilename(romBase) {
+				fallbackTitles = []string{romStem}
+			}
+
+			in := storage.UpsertGameInput{
+				SystemSlug:             slug,
+				CanonicalTitle:         title,
+				ReleaseType:            relType,
+				Source:                 "esde",
+				FetchedAt:              now,
+				RomHashes:              []storage.RomHash{rh},
+				PreserveExistingFields: !opts.ImportMetadata,
+				MatchFallbackTitles:    fallbackTitles,
+			}
+			if opts.ImportMetadata {
+				in.Description = strings.TrimSpace(g.Desc)
+				in.ReleaseDate = parseESDEDate(g.ReleaseDate)
+				in.Developer = strings.TrimSpace(g.Developer)
+				in.Publisher = strings.TrimSpace(g.Publisher)
+				in.Genres = genres
+				in.Players = strings.TrimSpace(g.Players)
+				in.Rating = rating
+			}
+
+			gid, created, err := store.UpsertGameWithStatus(ctx, in)
 			if err != nil {
 				return stats, fmt.Errorf("upsert ES-DE game %q: %w", title, err)
 			}
-			stats.GamesInserted++
+			if created {
+				stats.GamesInserted++
+			} else {
+				stats.GamesMerged++
+			}
 			stats.HashesAdded++
 
 			if opts.ImportMedia && cas != nil {
@@ -276,7 +296,6 @@ func importESDELayout(
 						Provider:  "esde",
 						Endpoint:  "esde_import",
 						MediaType: ssMediaType,
-						Region:    "wor",
 					}); err == nil {
 						stats.MediaImported++
 					} else {
@@ -398,24 +417,34 @@ func importSkyscraperLayout(
 				hashes = append(hashes, storage.RomHash{SHA1: sha1ID, Source: "esde"})
 			}
 
-			gid, err := store.UpsertGame(ctx, storage.UpsertGameInput{
-				SystemSlug:     slug,
-				CanonicalTitle: title,
-				Description:    sg.fields["description"],
-				ReleaseDate:    parseESDEDate(sg.fields["releasedate"]),
-				Developer:      sg.fields["developer"],
-				Publisher:      sg.fields["publisher"],
-				Genres:         genres,
-				Players:        sg.fields["players"],
-				Rating:         rating,
-				Source:         "esde",
-				FetchedAt:      now,
-				RomHashes:      hashes,
-			})
+			in := storage.UpsertGameInput{
+				SystemSlug:             slug,
+				CanonicalTitle:         title,
+				ReleaseType:            storage.InferReleaseTypeFromTitle(title),
+				Source:                 "esde",
+				FetchedAt:              now,
+				RomHashes:              hashes,
+				PreserveExistingFields: !opts.ImportMetadata,
+			}
+			if opts.ImportMetadata {
+				in.Description = sg.fields["description"]
+				in.ReleaseDate = parseESDEDate(sg.fields["releasedate"])
+				in.Developer = sg.fields["developer"]
+				in.Publisher = sg.fields["publisher"]
+				in.Genres = genres
+				in.Players = sg.fields["players"]
+				in.Rating = rating
+			}
+
+			gid, created, err := store.UpsertGameWithStatus(ctx, in)
 			if err != nil {
 				return stats, err
 			}
-			stats.GamesInserted++
+			if created {
+				stats.GamesInserted++
+			} else {
+				stats.GamesMerged++
+			}
 			stats.HashesAdded += len(hashes)
 
 			if opts.ImportMedia && cas != nil {
@@ -437,7 +466,6 @@ func importSkyscraperLayout(
 						Provider:  "esde",
 						Endpoint:  "skyscraper_import",
 						MediaType: ssMediaType,
-						Region:    "wor",
 					}); err == nil {
 						stats.MediaImported++
 					}

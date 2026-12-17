@@ -77,15 +77,17 @@ JSON API errors use a consistent envelope:
 
 ### Browse Catalog (`GET /v1/games`)
 
-Returns a paginated alphabetical (`canonical_title COLLATE NOCASE ASC, id ASC`) list of cached canonical games backed by covering SQLite indexes (`idx_games_title_nocase` / `idx_games_system_title_nocase`).
+Returns a paginated alphabetical (`canonical_title COLLATE NOCASE ASC, id ASC`) list of cached canonical games backed by covering SQLite indexes (`idx_games_title_nocase`, `idx_games_system_title_nocase`, `idx_games_release_type_title`, and `idx_games_system_release_type_title`).
 
 | Parameter | Default | Constraints |
 |---|---|---|
 | `system` | `""` | Optional system slug/alias filter. |
+| `release_type` | `""` | Optional exact canonical release type filter: `official`, `rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, `bios`. Invalid values return `400 Bad Request` (`invalid_release_type`). Takes precedence over `hide_unofficial`. |
+| `hide_unofficial` | `false` | Set `true` to hide unofficial classifications (`rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, `bios`), keeping `official` and unclassified (`""`) games. *(Enabled by default in the Web Dashboard.)* |
 | `limit` | `25` | Clamped to `1..100`. |
 | `offset` | `0` | Non-negative pagination offset. |
 
-Returns `{"items": [...], "limit": 25, "offset": 0, "has_more": true}` (`"items": []` when empty).
+Returns `{"items": [...], "limit": 25, "offset": 0, "has_more": true}` (`"items": []` when empty). Each item includes `"release_type"` when classified (omitted when unknown).
 
 ### Game Lookup (`GET /v1/games/lookup`)
 
@@ -128,6 +130,7 @@ curl -s "http://localhost:8080/v1/games/lookup?system=snes&crc32=B19ED489&fetch=
   "system_slug": "snes",
   "canonical_title": "Super Mario World",
   "release_date": "1990-11-21",
+  "release_type": "official",
   "developer": "Nintendo",
   "publisher": "Nintendo",
   "genres": ["Platform", "Adventure"],
@@ -172,12 +175,14 @@ curl -s -X POST http://localhost:8080/v1/games/lookup/batch \
 
 ### Full-Text Search (`GET /v1/games/search`)
 
-Searches `canonical_title`, `alt_titles`, and `description` via SQLite FTS5 (`games_fts`).
+Searches `canonical_title`, `alt_titles`, and `description` via SQLite FTS5 (`games_fts`) using calibrated weighted BM25 scoring (`bm25(games_fts, 10.0, 5.0, 1.0)`). The final search token is queried as `("tok" OR "tok"*)` (filtering punctuation-only tokens cleanly) so exact word matches strongly outrank prefix-only matches while preserving search-as-you-type responsiveness. To counteract SQLite FTS5's whole-document length penalty on rich descriptions and deprioritize barebones stubs, scores are scaled by a `0..4` metadata-richness factor (`description`, `release_date`, `developer`/`publisher`, `genres`) and clamped community rating: `official` rows receive `1.15 + 0.05×richness + 0.20×rating`, unclassified rows receive `0.70 + 0.075×richness`, unofficial rows (`rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, `bios`) receive `0.65×` plus a `+0.5` tie-breaker, ties break by `rating DESC, id ASC`, and exact normalized title matches receive a tiered boost (`-15.0` for `official`, `-8.0` for populated unclassified, `0.0` for barebones unclassified stubs and unofficial) so complete official releases surface first without preventing exact multi-token ROM-hack searches from ranking #1.
 
 | Parameter | Default | Constraints |
 |---|---|---|
 | `q` *(required)* | — | Search query string. |
 | `system` | `""` | Optional system slug/alias filter. |
+| `release_type` | `""` | Optional exact canonical release type filter (`official`, `rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, `bios`). Invalid values return `400 Bad Request` (`invalid_release_type`). Takes precedence over `hide_unofficial`. |
+| `hide_unofficial` | `false` | Set `true` to exclude unofficial classifications (`rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, `bios`). |
 | `limit` | `25` | Clamped to `1..100`. |
 | `offset` | `0` | Non-negative pagination offset. |
 

@@ -521,6 +521,13 @@ code {
   gap: 0.35rem;
 }
 
+.title-cell {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
 /* Modal */
 .modal-backdrop {
   position: fixed;

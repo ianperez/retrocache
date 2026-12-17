@@ -86,8 +86,10 @@ func (s *Store) UpsertGamesBatch(ctx context.Context, inputs []UpsertGameInput) 
 		} else {
 			gameID = existing.ID
 			targetSlug = existing.SystemSlug
-			if err := mergeAndUpdateGameTx(ctx, tx, existing, in, normTitle, now); err != nil {
-				return res, err
+			if !in.PreserveExistingFields {
+				if err := mergeAndUpdateGameTx(ctx, tx, existing, in, normTitle, now); err != nil {
+					return res, err
+				}
 			}
 			res.Merged++
 		}
@@ -121,6 +123,7 @@ func (s *Store) AppendAltTitlesByLaunchBoxID(ctx context.Context, alts map[int64
 	defer func() { _ = tx.Rollback() }()
 
 	updated := 0
+	matchedIDs := make(map[int64]struct{}, len(alts))
 	for lbID, newNames := range alts {
 		if ctx.Err() != nil {
 			return updated, ctx.Err()
@@ -135,8 +138,12 @@ func (s *Store) AppendAltTitlesByLaunchBoxID(ctx context.Context, alts map[int64
 		if g == nil {
 			continue
 		}
+		matchedIDs[g.ID] = struct{}{}
 		merged := dedupeStrings(append(g.AltTitles, newNames...))
 		if len(merged) == len(g.AltTitles) {
+			if err := syncGameAltTitlesTx(ctx, tx, g.ID, g.SystemSlug, merged); err != nil {
+				return updated, err
+			}
 			continue
 		}
 		altJSON, _ := json.Marshal(merged)
@@ -153,11 +160,20 @@ func (s *Store) AppendAltTitlesByLaunchBoxID(ctx context.Context, alts map[int64
 		`, string(altJSON), altText, string(fsJSON), now, g.ID); err != nil {
 			return updated, err
 		}
+		if err := syncGameAltTitlesTx(ctx, tx, g.ID, g.SystemSlug, merged); err != nil {
+			return updated, err
+		}
 		updated++
 	}
 
 	if err := tx.Commit(); err != nil {
 		return updated, err
+	}
+
+	if len(matchedIDs) > 0 {
+		if _, err := deduplicateLibretroOrphansByAltTitles(ctx, s.writeDB, matchedIDs); err != nil {
+			return updated, fmt.Errorf("deduplicate libretro alt-title orphans: %w", err)
+		}
 	}
 	return updated, nil
 }
@@ -188,14 +204,9 @@ func (s *Store) ListGamesMissingProvider(ctx context.Context, provider, systemSl
 		sb   strings.Builder
 		args []any
 	)
+	sb.WriteString(`SELECT`)
+	sb.WriteString(gameSelectColumnsAliased)
 	sb.WriteString(`
-		SELECT
-			g.id, g.system_slug, g.canonical_title, g.normalized_title,
-			g.alt_titles_json, g.description, COALESCE(g.release_date,''),
-			COALESCE(g.developer,''), COALESCE(g.publisher,''), g.genres_json,
-			COALESCE(g.players,''), g.rating, COALESCE(g.region,''),
-			g.screenscraper_id, g.launchbox_id, g.igdb_id, g.steamgriddb_id,
-			g.source_priority, g.field_sources_json, g.provider_fetched_at, g.updated_at
 		FROM games g
 		WHERE g.provider_fetched_at NOT LIKE ?
 	`)

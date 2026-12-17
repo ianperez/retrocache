@@ -110,6 +110,20 @@
           <select id="catalog-system" class="select" aria-label="Filter by system">
             <option value="">All Systems</option>
           </select>
+          <select id="catalog-release-type" class="select" aria-label="Filter by release type">
+            <option value="">All Release Types</option>
+            <option value="official">Official</option>
+            <option value="rom_hack">ROM Hack</option>
+            <option value="homebrew">Homebrew</option>
+            <option value="unlicensed">Unlicensed</option>
+            <option value="prototype">Prototype</option>
+            <option value="demo">Demo</option>
+            <option value="bios">BIOS</option>
+          </select>
+          <label class="checkbox-label">
+            <input type="checkbox" id="catalog-hide-unofficial" checked>
+            <span>Hide unofficial / ROM hacks</span>
+          </label>
           <button type="button" id="catalog-clear" class="btn btn-ghost">Clear</button>
         </div>
         <div class="toolbar-meta">

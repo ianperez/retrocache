@@ -199,7 +199,7 @@ Every command accepts the global persistent flag `-c` / `--config <path>` (or `R
 | `retrocache stats` | Print local SQLite and MediaCAS statistics as JSON | — |
 | `retrocache import libretro` | Import ClrMamePro `.dat`, Logiqx XML `.dat`, `.zip` DAT archives, or RetroArch `.rdb` files | [Pre-Warming & Snapshots](./prewarming-and-snapshots.md#2-libretro--no-intro--redump-dats--rdbs) |
 | `retrocache import launchbox` | Import LaunchBox `Metadata.zip` / `Metadata.xml` (local or `--download`) | [Pre-Warming & Snapshots](./prewarming-and-snapshots.md#1-launchbox-public-metadata) |
-| `retrocache import esde` | Ingest existing ES-DE (`gamelist.xml` + `downloaded_media`) or Skyscraper caches | [Pre-Warming & Snapshots](./prewarming-and-snapshots.md#3-existing-es-de--skyscraper-libraries) |
+| `retrocache import esde` | Harvest local media and ROM hashes (plus opt-in `--import-metadata`) from ES-DE or Skyscraper caches | [Pre-Warming & Snapshots](./prewarming-and-snapshots.md#3-existing-es-de--skyscraper-libraries) |
 | `retrocache snapshot export` | Export a portable `.tar.zst` cache snapshot (strips restricted providers by default) | [Pre-Warming & Snapshots](./prewarming-and-snapshots.md#portable-tarzst-snapshots) |
 | `retrocache snapshot import` | Import and merge a `.tar.zst` snapshot into local SQLite + MediaCAS | [Pre-Warming & Snapshots](./prewarming-and-snapshots.md#portable-tarzst-snapshots) |
 | `retrocache prewarm` | Run quota-aware `PriorityLow` trickle enrichment (`screenscraper`, `hasheous`, `igdb`) | [Pre-Warming & Snapshots](./prewarming-and-snapshots.md#4-quota-aware-trickle-pre-warmer) |

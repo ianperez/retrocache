@@ -384,7 +384,7 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 		SELECT
 			id, canonical_title, alt_titles_json, alt_titles_text, description,
 			COALESCE(release_date,''), COALESCE(developer,''), COALESCE(publisher,''),
-			genres_json, COALESCE(players,''), rating, COALESCE(region,''),
+			genres_json, COALESCE(players,''), rating, COALESCE(region,''), COALESCE(release_type,''),
 			screenscraper_id, igdb_id, steamgriddb_id,
 			source_priority, field_sources_json, provider_fetched_at
 		FROM games
@@ -414,9 +414,10 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 		pub        string
 		genresJSON string
 		players    string
-		rating     sql.NullFloat64
-		region     string
-		ssID       sql.NullInt64
+		rating      sql.NullFloat64
+		region      string
+		releaseType string
+		ssID        sql.NullInt64
 		igdbID     sql.NullInt64
 		sgdbID     sql.NullInt64
 		srcPrio    string
@@ -429,7 +430,7 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 		if err := rows.Scan(
 			&r.id, &r.title, &r.altJSON, &r.altText, &r.desc,
 			&r.relDate, &r.dev, &r.pub,
-			&r.genresJSON, &r.players, &r.rating, &r.region,
+			&r.genresJSON, &r.players, &r.rating, &r.region, &r.releaseType,
 			&r.ssID, &r.igdbID, &r.sgdbID,
 			&r.srcPrio, &r.fsJSON, &r.pfJSON,
 		); err != nil {
@@ -445,6 +446,10 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var altTableCount int
+	_ = tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'game_alt_titles'`).Scan(&altTableCount)
+	hasAltTitlesTable := altTableCount > 0
 
 	for _, r := range affected {
 		fs := map[string]string{}
@@ -470,6 +475,10 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 		clearIfRestricted("publisher", &r.pub)
 		clearIfRestricted("players", &r.players)
 		clearIfRestricted("region", &r.region)
+		if storage.IsRestrictedProvider(fs["release_type"]) || (fs["release_type"] == "" && storage.IsRestrictedProvider(r.srcPrio)) {
+			r.releaseType = ""
+			delete(fs, "release_type")
+		}
 		if storage.IsRestrictedProvider(fs["genres"]) {
 			r.genresJSON = "[]"
 			delete(fs, "genres")
@@ -478,10 +487,12 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 			r.rating = sql.NullFloat64{}
 			delete(fs, "rating")
 		}
+		scrubbedAltTitles := false
 		if storage.IsRestrictedProvider(fs["alt_titles"]) || (fs["alt_titles"] == "" && storage.IsRestrictedProvider(r.srcPrio)) {
 			r.altJSON = "[]"
 			r.altText = ""
 			delete(fs, "alt_titles")
+			scrubbedAltTitles = true
 		}
 
 		// Clear external IDs ONLY when attributed to a restricted provider (defaulting legacy
@@ -530,6 +541,12 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 		newFS, _ := json.Marshal(fs)
 		newPF, _ := json.Marshal(pf)
 
+		if scrubbedAltTitles && hasAltTitlesTable {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM game_alt_titles WHERE game_id = ?`, r.id); err != nil {
+				return err
+			}
+		}
+
 		var ratingVal, ssVal, igdbVal, sgdbVal any
 		if r.rating.Valid {
 			ratingVal = r.rating.Float64
@@ -547,13 +564,13 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 			UPDATE games SET
 				canonical_title = ?, normalized_title = ?, alt_titles_json = ?, alt_titles_text = ?,
 				description = ?, release_date = ?, developer = ?, publisher = ?,
-				genres_json = ?, players = ?, rating = ?, region = ?,
+				genres_json = ?, players = ?, rating = ?, region = ?, release_type = ?,
 				screenscraper_id = ?, igdb_id = ?, steamgriddb_id = ?,
 				source_priority = ?, field_sources_json = ?, provider_fetched_at = ?
 			WHERE id = ?
 		`, r.title, storage.NormalizeTitle(r.title), r.altJSON, r.altText,
 			r.desc, nullEmpty(r.relDate), nullEmpty(r.dev), nullEmpty(r.pub),
-			r.genresJSON, nullEmpty(r.players), ratingVal, nullEmpty(r.region),
+			r.genresJSON, nullEmpty(r.players), ratingVal, nullEmpty(r.region), r.releaseType,
 			ssVal, igdbVal, sgdbVal,
 			r.srcPrio, string(newFS), string(newPF), r.id); err != nil {
 			return err
@@ -855,11 +872,31 @@ func mergeSnapshotDB(
 	_ = hRows.Close()
 
 	// 3. Merge games via deterministic UpsertGame (preserving per-field provenance and provider_fetched_at).
+	// Check whether the snapshot DB includes the migration-005 release_type column for pre-005 compatibility.
+	hasReleaseTypeCol := false
+	if colRows, cerr := srcDB.QueryContext(ctx, `PRAGMA table_info(games)`); cerr == nil {
+		for colRows.Next() {
+			var cid int
+			var colName, colType string
+			var notNull int
+			var dflt sql.NullString
+			var pk int
+			if scanErr := colRows.Scan(&cid, &colName, &colType, &notNull, &dflt, &pk); scanErr == nil && strings.EqualFold(colName, "release_type") {
+				hasReleaseTypeCol = true
+			}
+		}
+		_ = colRows.Close()
+	}
+
+	releaseTypeExpr := `''`
+	if hasReleaseTypeCol {
+		releaseTypeExpr = `COALESCE(release_type,'')`
+	}
 	gRows, err := srcDB.QueryContext(ctx, `
 		SELECT
 			id, system_slug, canonical_title, alt_titles_json, description,
 			COALESCE(release_date,''), COALESCE(developer,''), COALESCE(publisher,''),
-			genres_json, COALESCE(players,''), rating, COALESCE(region,''),
+			genres_json, COALESCE(players,''), rating, COALESCE(region,''), `+releaseTypeExpr+`,
 			screenscraper_id, launchbox_id, igdb_id, steamgriddb_id, source_priority,
 			COALESCE(field_sources_json,'{}'), COALESCE(provider_fetched_at,'{}'), updated_at
 		FROM games
@@ -890,12 +927,15 @@ func mergeSnapshotDB(
 		if err := gRows.Scan(
 			&oldID, &in.SystemSlug, &in.CanonicalTitle, &altJSON, &in.Description,
 			&in.ReleaseDate, &in.Developer, &in.Publisher,
-			&genresJSON, &in.Players, &rating, &in.Region,
+			&genresJSON, &in.Players, &rating, &in.Region, &in.ReleaseType,
 			&ssID, &lbID, &igdbID, &sgdbID, &in.Source,
 			&fsJSON, &pfJSON, &in.FetchedAt,
 		); err != nil {
 			_ = gRows.Close()
 			return err
+		}
+		if !hasReleaseTypeCol && strings.EqualFold(in.Source, "libretro") {
+			in.ReleaseType = storage.InferReleaseTypeFromTitle(in.CanonicalTitle)
 		}
 		_ = json.Unmarshal([]byte(altJSON), &in.AltTitles)
 		_ = json.Unmarshal([]byte(genresJSON), &in.Genres)
@@ -1010,6 +1050,12 @@ func mergeSnapshotDB(
 			}
 		}
 		_ = rRows.Close()
+	}
+
+	// 6. Deduplicate any pre-existing libretro-only regional stubs against newly merged alt titles
+	// strictly AFTER media_assets and provider_responses have finished remapping oldToNewGameID.
+	if _, err := store.DeduplicateLibretroOrphansByAltTitles(ctx); err != nil {
+		return fmt.Errorf("deduplicate libretro alt-title orphans after snapshot import: %w", err)
 	}
 
 	_ = batchSize

@@ -80,14 +80,15 @@ RetroCache embeds pure-Go SQLite (`modernc.org/sqlite`, `CGO_ENABLED=0`) using *
 | Table | Purpose |
 |---|---|
 | `systems` | 81 built-in systems seeded from [systems_map.yaml](../internal/config/systems_map.yaml) plus auto-provisioned `ss-<id>` entries. |
-| `games` | Canonical deduplicated game records with per-system unique external IDs (`screenscraper_id`, `igdb_id`, `steamgriddb_id`, `launchbox_id`), `normalized_title`, and `field_sources_json`. |
+| `games` | Canonical deduplicated game records with per-system unique external IDs (`screenscraper_id`, `igdb_id`, `steamgriddb_id`, `launchbox_id`), `normalized_title`, canonical `release_type`, and `field_sources_json`. |
+| `game_alt_titles` | Indexed `(system_slug, normalized_title)` alternate-title lookup table (`ON DELETE CASCADE`) for deterministic regional/alias merge matching. |
 | `games_fts` | FTS5 virtual table synchronized via triggers across `canonical_title`, `alt_titles`, and `description`. |
 | `rom_hashes` | CRC32 / MD5 / SHA-1 / filename / size indexes linking multiple regional ROM variants to a single canonical `games.id`. |
 | `provider_responses` | zstd-compressed raw upstream API payloads (`jeuInfos`, lists, searches, negative `404` entries) with scrubbed credentials and hit counters. |
 | `media_blobs` | Content-addressed binary metadata (`sha256`, `media_category`, `content_type`, `size_bytes`, `last_accessed_at`, `access_count`). |
 | `media_assets` | Maps `(game_id, media_type, region, source)` to `media_blobs.sha256` (including negative `404` media markers). |
 | `provider_state` | Persisted quota counters and circuit-breaker state across restarts (always excluded from snapshots). |
-| `schema_migrations` | Tracks SQL migrations (`001_initial.sql`, `003_per_system_provider_ids.sql`, `004_games_browse_indexes.sql`) and Go data migrations (`go_002_backfill_normalized_title`). |
+| `schema_migrations` | Tracks SQL migrations (`001_initial.sql`, `003_per_system_provider_ids.sql`, `004_games_browse_indexes.sql`, `005_release_type.sql`, `006_game_alt_titles.sql`) and Go data migrations (`go_002_backfill_normalized_title`, `go_005_backfill_release_type`, `go_006_backfill_alt_titles_and_dedup`). |
 
 - **Per-system provider IDs (`003_per_system_provider_ids.sql`)**: `igdb_id` and `steamgriddb_id` uniqueness is scoped per `(system_slug, <id>)` so multi-platform titles (e.g. *Chrono Trigger* on SNES, PS1, and NDS) coexist cleanly as distinct canonical games.
 - **Batched `HitFlusher`**: Cache hits increment in-memory counters and flush asynchronously to SQLite every `storage.hit_flush_interval` (default `5s`), eliminating write contention on hot read paths.
@@ -100,13 +101,15 @@ When multiple sources describe the same game (matched deterministically by exter
 |---|---|---|
 | `screenscraper` | `100` | Highest-priority retro metadata & media. |
 | `igdb` | `90` | Authoritative synopsis, release dates, developer/publisher, genres, ratings. |
-| `esde` | `80` | Local scraped ES-DE / Skyscraper library imports. |
-| `launchbox` | `70` | Open LaunchBox `Metadata.zip` catalog & alternate titles. |
-| `steamgriddb` | `60` | Community artwork ID link. |
+| `launchbox` | `70` | Open LaunchBox `Metadata.zip` catalog, canonical titles, `<ReleaseType>`, & alternate titles. |
+| `steamgriddb` | `60` | Community artwork ID link & media (outranks local ES-DE art in `FindGameMediaByType`). |
+| `esde` | `55` | Local ES-DE / Skyscraper library imports (media + ROM hashes only by default; opt-in `--import-metadata` fallback). |
 | `hasheous` | `45` | Keyless ROM hash-to-ID bridge + fallback DAT metadata/description. |
 | `libretro` | `40` | Open No-Intro / Redump / Libretro DAT & RDB hashes. |
 
 - **Trailing-article normalization**: `NormalizeTitle` reorders anchored trailing articles (`, The`, `, A`, `, An` at end-of-string or before ` - ` / `:`) without mangling appositive commas so LaunchBox and No-Intro/Redump titles merge cleanly.
+- **Collision-safe title & regional alt-title matching (`game_alt_titles`)**: Title-based matching guards against conflicting same-provider external IDs (e.g. distinct LaunchBox `DatabaseID`s sharing a parenthetical-stripped `normalized_title`), separates pre-release variants (`prototype`, `demo`) from distinct unofficial works (`rom_hack`, `homebrew`, `unlicensed`, `bios`), allows order-independent `libretro` `homebrew` ↔ authoritative `unlicensed` merging (No-Intro `(Aftermarket) (Unl)` vs LaunchBox `Unlicensed`), blocks retail DAT dumps from attaching to `homebrew` or parenthetically disambiguated unofficial rows, and supports transient `MatchFallbackTitles` (e.g. ES-DE ROM filename stems when `<name>` drops a publisher prefix). When direct `(system_slug, normalized_title)` misses, `findExistingGameTx` checks `game_alt_titles` (and reverse-direction `libretro` stubs on incoming `AltTitles`), merging strictly when unambiguous (`count == 1`). `go_006_backfill_alt_titles_and_dedup` and `AppendAltTitlesByLaunchBoxID` also deduplicate regional `libretro`-only stubs in place while preserving `rom_hashes`, `media_assets`, `provider_responses`, and orphan `alt_titles`.
+- **Canonical `release_type` & DAT merge guards (`internal/storage/release_type.go`)**: Source-specific labels (LaunchBox `<ReleaseType>`, IGDB `game_type`, MAME `isbios="yes"`, and Libretro/No-Intro/Redump title tags with strictly distinct priority tiers `bios > rom_hack > pirate/bootleg > homebrew/aftermarket > unl > prototype > demo`, excluding generic `(Program)` from `bios`) normalize at write time to `""` (unknown), `official`, `rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, or `bios`. During merges, equal-rank `libretro` variant dumps (`(Beta)`, `(Proto)`, `(Sample)`, `(bootleg)`) cannot overwrite an untagged retail `canonical_title`, `libretro` cannot downgrade an `official` classification or taint an untagged retail game, and arriving untagged retail entries clear stale `libretro`-only pre-release (`prototype`/`demo`) tags without disturbing distinct unofficial classifications or LaunchBox/IGDB values.
 - **Per-field provenance (`field_sources_json`)**: Every merged field tracks its originating provider. When a higher-priority source supplies an *identical* value to an existing open source, the open-source attribution is preserved so default snapshot exports (`--include-restricted=false`) retain open data while cleanly scrubbing restricted fields.
 
 ### Extensionless MediaCAS & LRU Eviction

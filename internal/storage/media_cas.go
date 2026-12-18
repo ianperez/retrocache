@@ -227,6 +227,62 @@ func (c *MediaCAS) ListGameMedia(ctx context.Context, gameID int64) ([]MediaAsse
 	return out, rows.Err()
 }
 
+// ListGameMediaBatch returns all available cached media assets (status_code = 200 and non-null blob)
+// for the given canonical game IDs in a single SQL query keyed by game_id.
+func (c *MediaCAS) ListGameMediaBatch(ctx context.Context, gameIDs []int64) (map[int64][]MediaAsset, error) {
+	out := make(map[int64][]MediaAsset, len(gameIDs))
+	if len(gameIDs) == 0 {
+		return out, nil
+	}
+	seen := make(map[int64]struct{}, len(gameIDs))
+	placeholders := make([]string, 0, len(gameIDs))
+	args := make([]any, 0, len(gameIDs))
+	for _, id := range gameIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	if len(args) == 0 {
+		return out, nil
+	}
+
+	query := `
+		SELECT
+			a.cache_key, a.game_id, a.provider, a.endpoint, COALESCE(a.provider_game_id, ''),
+			a.media_type, COALESCE(a.region, ''), a.blob_sha256,
+			a.status_code, a.fetched_at, a.expires_at,
+			b.crc32, b.md5, b.sha1, b.media_category, b.content_type,
+			b.size_bytes, b.created_at, b.last_accessed_at, b.access_count
+		FROM media_assets a
+		JOIN media_blobs b ON b.sha256 = a.blob_sha256
+		WHERE a.game_id IN (` + strings.Join(placeholders, ",") + `)
+		  AND a.status_code = 200 AND a.blob_sha256 IS NOT NULL
+		ORDER BY a.game_id ASC, a.media_type ASC, a.region ASC
+	`
+	rows, err := c.store.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		a, err := scanMediaAssetRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		if a.GameID != nil {
+			out[*a.GameID] = append(out[*a.GameID], *a)
+		}
+	}
+	return out, rows.Err()
+}
+
 // FindGameMediaByType selects the best cached media asset for (gameID, mediaType) honoring preferredRegions.
 func (c *MediaCAS) FindGameMediaByType(ctx context.Context, gameID int64, mediaType string, preferredRegions []string) (*MediaAsset, error) {
 	all, err := c.ListGameMedia(ctx, gameID)

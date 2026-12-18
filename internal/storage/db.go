@@ -668,6 +668,11 @@ func seedSystems(ctx context.Context, db *sql.DB, reg *config.SystemRegistry) er
 		var ssID any
 		if sys.ScreenScraperID > 0 {
 			ssID = sys.ScreenScraperID
+			// Clear any stale screenscraper_id owned by another slug (e.g. an auto-provisioned
+			// "ss-<id>" row on an existing DB) so seeding never fails on the UNIQUE constraint.
+			if _, err := tx.ExecContext(ctx, `UPDATE systems SET screenscraper_id = NULL WHERE screenscraper_id = ? AND slug != ?`, sys.ScreenScraperID, sys.Slug); err != nil {
+				return fmt.Errorf("clear conflicting screenscraper_id %d for %q: %w", sys.ScreenScraperID, sys.Slug, err)
+			}
 		}
 		var igdbID any
 		if sys.IGDBPlatformID > 0 {

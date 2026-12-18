@@ -18,7 +18,7 @@ systems:
     display_name: "Super Nintendo Entertainment System"
     screenscraper_id: 4
     igdb_platform_id: 19
-    esde_aliases: ["snes", "sfc", "snesna"]
+    esde_aliases: ["snes", "sfc", "snesna", "snes-msu1"]
     libretro_names: ["Nintendo - Super Nintendo Entertainment System"]
     launchbox_platforms: ["Super Nintendo Entertainment System"]
   - slug: n64
@@ -62,7 +62,7 @@ systems:
     display_name: "Game Boy"
     screenscraper_id: 9
     igdb_platform_id: 33
-    esde_aliases: ["gb"]
+    esde_aliases: ["gb", "sgb"]
     libretro_names: ["Nintendo - Game Boy"]
     launchbox_platforms: ["Nintendo Game Boy"]
   - slug: gbc
@@ -398,7 +398,7 @@ systems:
     display_name: "Philips CD-i"
     screenscraper_id: 133
     igdb_platform_id: 117
-    esde_aliases: ["cdi"]
+    esde_aliases: ["cdi", "cdimono1"]
     libretro_names: ["Philips - CD-i"]
     launchbox_platforms: ["Philips CD-i"]
   - slug: colecovision
@@ -456,7 +456,7 @@ systems:
     display_name: "Arcade"
     screenscraper_id: 75
     igdb_platform_id: 52
-    esde_aliases: ["arcade", "mame", "fbneo", "fba", "cps", "cps1", "cps2", "cps3", "daphne"]
+    esde_aliases: ["arcade", "mame", "mame-libretro", "fbneo", "fba", "cps", "cps1", "cps2", "cps3", "daphne"]
     libretro_names: ["MAME", "MAME 2003-Plus", "FBNeo - Arcade Games"]
     launchbox_platforms: ["Arcade"]
 
@@ -472,7 +472,7 @@ systems:
     display_name: "Microsoft Windows"
     screenscraper_id: 138
     igdb_platform_id: 6
-    esde_aliases: ["windows", "pc-win"]
+    esde_aliases: ["windows", "pc-win", "pcwindows", "steam"]
     libretro_names: ["Windows"]
     launchbox_platforms: ["Windows"]
   - slug: scummvm
@@ -587,3 +587,166 @@ systems:
     esde_aliases: ["trs-80", "coco"]
     libretro_names: ["Tandy - TRS-80"]
     launchbox_platforms: ["Tandy TRS-80"]
+
+  # Additional ES-DE Consoles, Handhelds, Computers & Engines
+  - slug: satellaview
+    display_name: "Nintendo Satellaview"
+    screenscraper_id: 107
+    igdb_platform_id: 58
+    esde_aliases: ["satellaview"]
+    libretro_names: ["Nintendo - Satellaview"]
+    launchbox_platforms: ["Nintendo Satellaview"]
+  - slug: sufami
+    display_name: "Bandai SuFami Turbo"
+    screenscraper_id: 108
+    igdb_platform_id: 0
+    esde_aliases: ["sufami"]
+    libretro_names: ["Nintendo - Sufami Turbo"]
+    launchbox_platforms: ["Nintendo Sufami Turbo"]
+  - slug: macintosh
+    display_name: "Apple Macintosh"
+    screenscraper_id: 146
+    igdb_platform_id: 14
+    esde_aliases: ["macintosh", "mac"]
+    libretro_names: ["Apple - Macintosh"]
+    launchbox_platforms: ["Apple Mac OS"]
+  - slug: apple2gs
+    display_name: "Apple IIGS"
+    screenscraper_id: 217
+    igdb_platform_id: 115
+    esde_aliases: ["apple2gs"]
+    libretro_names: ["Apple - IIGS"]
+    launchbox_platforms: ["Apple IIGS"]
+  - slug: cdtv
+    display_name: "Commodore CDTV"
+    screenscraper_id: 129
+    igdb_platform_id: 158
+    esde_aliases: ["cdtv"]
+    libretro_names: ["Commodore - CDTV"]
+    launchbox_platforms: ["Commodore Amiga CDTV"]
+  - slug: gx4000
+    display_name: "Amstrad GX4000"
+    screenscraper_id: 87
+    igdb_platform_id: 0
+    esde_aliases: ["gx4000"]
+    libretro_names: ["Amstrad - GX4000"]
+    launchbox_platforms: ["Amstrad GX4000"]
+  - slug: megaduck
+    display_name: "Creatronic Mega Duck"
+    screenscraper_id: 90
+    igdb_platform_id: 0
+    esde_aliases: ["megaduck"]
+    libretro_names: ["Welback - Mega Duck"]
+    launchbox_platforms: ["Mega Duck"]
+  - slug: ngage
+    display_name: "Nokia N-Gage"
+    screenscraper_id: 30
+    igdb_platform_id: 42
+    esde_aliases: ["ngage"]
+    libretro_names: ["Nokia - N-Gage"]
+    launchbox_platforms: ["Nokia N-Gage"]
+  - slug: oric
+    display_name: "Tangerine Oric"
+    screenscraper_id: 131
+    igdb_platform_id: 0
+    esde_aliases: ["oric"]
+    libretro_names: ["Tangerine - Oric"]
+    launchbox_platforms: ["Oric Atmos"]
+  - slug: plus4
+    display_name: "Commodore Plus/4"
+    screenscraper_id: 99
+    igdb_platform_id: 94
+    esde_aliases: ["plus4"]
+    libretro_names: ["Commodore - Plus-4"]
+    launchbox_platforms: ["Commodore Plus 4"]
+  - slug: samcoupe
+    display_name: "MGT SAM Coupe"
+    screenscraper_id: 213
+    igdb_platform_id: 0
+    esde_aliases: ["samcoupe"]
+    libretro_names: ["MGT - SAM Coupe"]
+    launchbox_platforms: ["SAM Coupe"]
+  - slug: segapico
+    display_name: "Sega Pico"
+    screenscraper_id: 250
+    igdb_platform_id: 339
+    esde_aliases: ["segapico", "pico"]
+    libretro_names: ["Sega - PICO"]
+    launchbox_platforms: ["Sega Pico"]
+  - slug: ti99
+    display_name: "Texas Instruments TI-99/4A"
+    screenscraper_id: 205
+    igdb_platform_id: 129
+    esde_aliases: ["ti99"]
+    libretro_names: ["Texas Instruments - TI-99 4A"]
+    launchbox_platforms: ["Texas Instruments TI 99/4A"]
+  - slug: tic80
+    display_name: "TIC-80"
+    screenscraper_id: 222
+    igdb_platform_id: 0
+    esde_aliases: ["tic80"]
+    libretro_names: ["TIC-80"]
+    launchbox_platforms: ["TIC-80"]
+  - slug: vsmile
+    display_name: "VTech V.Smile"
+    screenscraper_id: 120
+    igdb_platform_id: 0
+    esde_aliases: ["vsmile"]
+    libretro_names: ["VTech - V.Smile"]
+    launchbox_platforms: ["VTech V.Smile"]
+  - slug: wasm4
+    display_name: "WASM-4"
+    screenscraper_id: 262
+    igdb_platform_id: 0
+    esde_aliases: ["wasm4"]
+    libretro_names: ["WASM-4"]
+    launchbox_platforms: ["WASM-4"]
+  - slug: windows3x
+    display_name: "Microsoft Windows 3.x"
+    screenscraper_id: 136
+    igdb_platform_id: 6
+    esde_aliases: ["windows3x"]
+    libretro_names: ["Microsoft - Windows 3.x"]
+    launchbox_platforms: ["Windows 3.X"]
+  - slug: x1
+    display_name: "Sharp X1"
+    screenscraper_id: 220
+    igdb_platform_id: 77
+    esde_aliases: ["x1"]
+    libretro_names: ["Sharp - X1"]
+    launchbox_platforms: ["Sharp X1"]
+  - slug: zx81
+    display_name: "Sinclair ZX81"
+    screenscraper_id: 77
+    igdb_platform_id: 373
+    esde_aliases: ["zx81"]
+    libretro_names: ["Sinclair - ZX 81"]
+    launchbox_platforms: ["Sinclair ZX-81"]
+  - slug: zxnext
+    display_name: "Sinclair ZX Spectrum Next"
+    screenscraper_id: 0
+    igdb_platform_id: 0
+    esde_aliases: ["zxnext"]
+    libretro_names: ["Sinclair - ZX Spectrum Next"]
+    launchbox_platforms: ["Sinclair ZX Spectrum Next"]
+  - slug: android
+    display_name: "Google Android"
+    screenscraper_id: 63
+    igdb_platform_id: 34
+    esde_aliases: ["android"]
+    libretro_names: ["Android"]
+    launchbox_platforms: ["Android"]
+  - slug: vpinball
+    display_name: "Visual Pinball"
+    screenscraper_id: 198
+    igdb_platform_id: 0
+    esde_aliases: ["vpinball"]
+    libretro_names: ["Visual Pinball"]
+    launchbox_platforms: ["Visual Pinball"]
+  - slug: fpinball
+    display_name: "Future Pinball"
+    screenscraper_id: 199
+    igdb_platform_id: 0
+    esde_aliases: ["fpinball"]
+    libretro_names: ["Future Pinball"]
+    launchbox_platforms: ["Future Pinball"]

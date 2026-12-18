@@ -658,3 +658,202 @@ func TestCatalogTotalDeepOffsetAndLetterJump(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase1ESDELookupMatchHeadersIncludeMediaAndSeedConflict(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	systems, err := config.LoadEmbeddedSystems()
+	if err != nil {
+		t.Fatalf("LoadEmbeddedSystems: %v", err)
+	}
+	cfg := config.Default()
+	cfg.Storage.DBPath = filepath.Join(tmp, "retrocache.db")
+	cfg.Storage.MediaDir = filepath.Join(tmp, "media")
+	cfg.Server.UIEnabled = false
+
+	// 1. Seed a conflicting auto-provisioned "ss-107" row (screenscraper_id=107) and verify
+	// reopening the DB resolves the UNIQUE conflict cleanly when seeding "satellaview" (id=107).
+	ctx, cancelRoot := context.WithCancel(context.Background())
+	store1, err := storage.Open(ctx, cfg.Storage.DBPath, systems)
+	if err != nil {
+		cancelRoot()
+		t.Fatalf("storage.Open initial: %v", err)
+	}
+	if _, err := store1.WriteDB().ExecContext(ctx, `UPDATE systems SET screenscraper_id = NULL WHERE slug = 'satellaview'`); err != nil {
+		t.Fatalf("clear satellaview ss id: %v", err)
+	}
+	if _, err := store1.WriteDB().ExecContext(ctx, `INSERT INTO systems (slug, display_name, screenscraper_id) VALUES ('ss-107', 'ss-107', 107)`); err != nil {
+		t.Fatalf("insert conflicting ss-107: %v", err)
+	}
+	_ = store1.Close()
+
+	store, err := storage.Open(ctx, cfg.Storage.DBPath, systems)
+	if err != nil {
+		cancelRoot()
+		t.Fatalf("storage.Open with conflicting ss-107: %v", err)
+	}
+	cas, err := storage.NewMediaCAS(store, cfg.Storage.MediaDir, logger)
+	if err != nil {
+		_ = store.Close()
+		cancelRoot()
+		t.Fatalf("NewMediaCAS: %v", err)
+	}
+	flusher := storage.NewHitFlusher(store, logger)
+	quota := upstream.NewQuotaGuard(ctx, "screenscraper", store, 2, 20, nil, logger)
+	quota.UpdateFromUserInfo(ctx, 12, 20000, 2, "1")
+	sched := upstream.NewScheduler(ctx, 2, 600, quota, logger)
+	ssClient := screenscraper.NewClient(cfg, upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true}), sched, quota, logger)
+	ssSvc := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, sched, quota, logger)
+	agg := provider.NewAggregator(cfg, store, cas, flusher, systems, ssSvc, nil, nil, nil, logger)
+	defer func() {
+		cancelRoot()
+		sched.Wait()
+		_ = store.Close()
+	}()
+	srv := api.NewServer(cfg, store, cas, flusher, systems, ssSvc, quota, logger)
+	srv.SetAggregator(agg)
+	h := srv.Handler()
+
+	// Verify satellaview reclaimed screenscraper_id=107 cleanly.
+	var satSSID sql.NullInt64
+	if err := store.ReadDB().QueryRowContext(ctx, `SELECT screenscraper_id FROM systems WHERE slug = 'satellaview'`).Scan(&satSSID); err != nil || !satSSID.Valid || satSSID.Int64 != 107 {
+		t.Fatalf("satellaview screenscraper_id = %+v (err=%v), want 107", satSSID, err)
+	}
+
+	// 2. Seed two SNES games: one with cached cover + negative 404 video, one with zero media.
+	g1, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "Super Metroid",
+		ReleaseType:    "official",
+		Source:         "launchbox",
+		RomHashes: []storage.RomHash{
+			{CRC32: "D63ED5F8", MD5: "21f3e98df4780ee1c667b84e57d88675", RomFilename: "Super Metroid (Japan, USA).sfc", Source: "libretro"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertGame g1: %v", err)
+	}
+	g2, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "Super Metroid: Redesign",
+		ReleaseType:    "rom_hack",
+		Source:         "launchbox",
+	})
+	if err != nil {
+		t.Fatalf("UpsertGame g2: %v", err)
+	}
+	if _, err := cas.CommitMediaFromReader(ctx, strings.NewReader("fake-png-cover"), "image/png", 1<<20, "image", storage.MetaCommitInfo{
+		CacheKey:  "p1-sm-cover",
+		GameID:    &g1,
+		Provider:  "esde",
+		Endpoint:  "esde_import",
+		MediaType: "box-2D",
+		Region:    "us",
+	}); err != nil {
+		t.Fatalf("CommitMediaFromReader: %v", err)
+	}
+	if err := cas.PutNegativeMediaAsset(ctx, storage.MediaAsset{
+		CacheKey:  "p1-sm-vid-404",
+		GameID:    &g1,
+		Provider:  "screenscraper",
+		Endpoint:  "mediaJeu",
+		MediaType: "video",
+	}); err != nil {
+		t.Fatalf("PutNegativeMediaAsset: %v", err)
+	}
+
+	// 3. Test ListGameMediaBatch directly (empty slice, deduplication, negative 404 exclusion).
+	emptyBatch, err := cas.ListGameMediaBatch(ctx, nil)
+	if err != nil || len(emptyBatch) != 0 {
+		t.Fatalf("ListGameMediaBatch(nil) = %v, %v", emptyBatch, err)
+	}
+	batch, err := cas.ListGameMediaBatch(ctx, []int64{g1, g2, g1})
+	if err != nil {
+		t.Fatalf("ListGameMediaBatch: %v", err)
+	}
+	if len(batch[g1]) != 1 || batch[g1][0].MediaType != "box-2D" || len(batch[g2]) != 0 {
+		t.Fatalf("unexpected ListGameMediaBatch result: %+v", batch)
+	}
+
+	// 4. Test X-RetroCache-Match, X-RetroCache-Quota-*, and cross-endpoint ETag parity on /v1/games/lookup.
+	recMD5 := httptest.NewRecorder()
+	h.ServeHTTP(recMD5, httptest.NewRequest(http.MethodGet, "/v1/games/lookup?system=snes&md5=21f3e98df4780ee1c667b84e57d88675", nil))
+	if recMD5.Code != http.StatusOK {
+		t.Fatalf("lookup by md5 = %d: %s", recMD5.Code, recMD5.Body.String())
+	}
+	if got := recMD5.Header().Get("X-RetroCache-Match"); got != "md5" {
+		t.Fatalf("X-RetroCache-Match = %q, want md5", got)
+	}
+	if recMD5.Header().Get("X-RetroCache-Quota-Used") != "12" || recMD5.Header().Get("X-RetroCache-Quota-Max") != "20000" {
+		t.Fatalf("unexpected quota headers: used=%q max=%q", recMD5.Header().Get("X-RetroCache-Quota-Used"), recMD5.Header().Get("X-RetroCache-Quota-Max"))
+	}
+	etag := recMD5.Header().Get("ETag")
+	reqByID := httptest.NewRequest(http.MethodGet, "/v1/games/"+strconv.FormatInt(g1, 10), nil)
+	reqByID.Header.Set("If-None-Match", etag)
+	recByID := httptest.NewRecorder()
+	h.ServeHTTP(recByID, reqByID)
+	if recByID.Code != http.StatusNotModified {
+		t.Fatalf("cross-endpoint ETag mismatch: /v1/games/%d returned %d, want 304", g1, recByID.Code)
+	}
+
+	// 5. Test ?allow_filename_fallback=true when MD5 misses vs default false.
+	recNoFallback := httptest.NewRecorder()
+	h.ServeHTTP(recNoFallback, httptest.NewRequest(http.MethodGet, "/v1/games/lookup?system=snes&md5=00000000000000000000000000000000&filename=Super+Metroid+(Japan,+USA).sfc", nil))
+	if recNoFallback.Code != http.StatusNotFound {
+		t.Fatalf("lookup with mismatched md5 without allow_filename_fallback = %d, want 404", recNoFallback.Code)
+	}
+	recFallback := httptest.NewRecorder()
+	h.ServeHTTP(recFallback, httptest.NewRequest(http.MethodGet, "/v1/games/lookup?system=snes&md5=00000000000000000000000000000000&filename=Super+Metroid+(Japan,+USA).sfc&allow_filename_fallback=true", nil))
+	if recFallback.Code != http.StatusOK || recFallback.Header().Get("X-RetroCache-Match") != "filename" {
+		t.Fatalf("lookup with allow_filename_fallback=true = %d (match=%q), want 200 filename", recFallback.Code, recFallback.Header().Get("X-RetroCache-Match"))
+	}
+
+	// 6. Test /v1/games/search?include_media=true vs false.
+	recSearchPlain := httptest.NewRecorder()
+	h.ServeHTTP(recSearchPlain, httptest.NewRequest(http.MethodGet, "/v1/games/search?q=Super+Metroid&system=snes", nil))
+	if recSearchPlain.Code != http.StatusOK || strings.Contains(recSearchPlain.Body.String(), `"media"`) {
+		t.Fatalf("search without include_media should omit media key: code=%d body=%s", recSearchPlain.Code, recSearchPlain.Body.String())
+	}
+
+	recSearchMedia := httptest.NewRecorder()
+	h.ServeHTTP(recSearchMedia, httptest.NewRequest(http.MethodGet, "/v1/games/search?q=Super+Metroid&system=snes&include_media=true", nil))
+	if recSearchMedia.Code != http.StatusOK {
+		t.Fatalf("search with include_media=true = %d: %s", recSearchMedia.Code, recSearchMedia.Body.String())
+	}
+	var searchWithMedia struct {
+		Items []api.GameDetailResponse `json:"items"`
+		Total int64                    `json:"total"`
+	}
+	if err := json.Unmarshal(recSearchMedia.Body.Bytes(), &searchWithMedia); err != nil {
+		t.Fatalf("decode search include_media=true: %v", err)
+	}
+	if searchWithMedia.Total != 2 || len(searchWithMedia.Items) != 2 {
+		t.Fatalf("unexpected include_media search count: total=%d len=%d", searchWithMedia.Total, len(searchWithMedia.Items))
+	}
+	if len(searchWithMedia.Items[0].Media) != 1 || searchWithMedia.Items[0].Media[0].ESDEAlias != "covers" {
+		t.Fatalf("expected 1 cover media on Super Metroid, got %+v", searchWithMedia.Items[0].Media)
+	}
+	// Second item (0 media) must still serialize "media":[] explicitly.
+	if !strings.Contains(recSearchMedia.Body.String(), `"media":[]`) {
+		t.Fatalf("expected explicit empty \"media\":[] for 0-media item in body: %s", recSearchMedia.Body.String())
+	}
+
+	// 7. Test X-RetroCache-Error: quota_exceeded on 503 when ScreenScraper daily quota breaker is tripped.
+	cfg.ScreenScraper.DevID = "dev"
+	cfg.ScreenScraper.DevPassword = "pass"
+	cfg.ScreenScraper.SSID = "user"
+	cfg.ScreenScraper.SSPassword = "secret"
+	quota.RecordUpstreamStatus(ctx, 430)
+	recQuota := httptest.NewRecorder()
+	h.ServeHTTP(recQuota, httptest.NewRequest(http.MethodGet, "/v1/games/lookup?system=snes&md5=11111111111111111111111111111111&fetch=true", nil))
+	if recQuota.Code != http.StatusServiceUnavailable {
+		t.Fatalf("lookup with tripped quota breaker = %d, want 503: %s", recQuota.Code, recQuota.Body.String())
+	}
+	if got := recQuota.Header().Get("X-RetroCache-Error"); got != "quota_exceeded" {
+		t.Fatalf("X-RetroCache-Error = %q, want quota_exceeded", got)
+	}
+	if recQuota.Header().Get("X-RetroCache-Quota-Used") != "12" || recQuota.Header().Get("X-RetroCache-Quota-Max") != "20000" {
+		t.Fatalf("unexpected quota headers on 503: used=%q max=%q", recQuota.Header().Get("X-RetroCache-Quota-Used"), recQuota.Header().Get("X-RetroCache-Quota-Max"))
+	}
+}

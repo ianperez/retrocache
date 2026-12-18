@@ -256,6 +256,19 @@ func (a *Aggregator) LookupGameV1(
 	forceRefresh bool,
 	providerOverride []string,
 ) (*storage.Game, string, error) {
+	g, status, _, err := a.LookupGameV1WithMatch(ctx, q, allowFetch, forceRefresh, providerOverride)
+	return g, status, err
+}
+
+// LookupGameV1WithMatch behaves like LookupGameV1 and also reports the canonical match_type
+// ("screenscraper_id", "igdb_id", "steamgriddb_id", "sha1", "md5", "crc32", "filename").
+func (a *Aggregator) LookupGameV1WithMatch(
+	ctx context.Context,
+	q storage.LookupQuery,
+	allowFetch bool,
+	forceRefresh bool,
+	providerOverride []string,
+) (*storage.Game, string, string, error) {
 	now := a.nowFunc()
 	if q.SystemSlug != "" && a.systems != nil {
 		if resolved, ok := a.systems.ResolveSlug(q.SystemSlug); ok {
@@ -274,9 +287,9 @@ func (a *Aggregator) LookupGameV1(
 	}
 
 	// 1. Local cache lookup.
-	existing, err := a.store.LookupGame(ctx, q)
+	existing, matchType, err := a.store.LookupGameWithMatch(ctx, q)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 
 	if existing != nil && !forceRefresh {
@@ -299,13 +312,13 @@ func (a *Aggregator) LookupGameV1(
 				if !fresh && allowFetch && a.cfg.Freshness.StaleWhileRevalidate && a.ss != nil {
 					a.ss.EnqueueV1SWR(q)
 				}
-				return existing, "HIT", nil
+				return existing, "HIT", matchType, nil
 			}
 		}
 	}
 
 	if !allowFetch {
-		return nil, "MISS", nil
+		return nil, "MISS", "", nil
 	}
 
 	// 2. Multi-provider fetch/enrichment chain.
@@ -327,7 +340,7 @@ func (a *Aggregator) LookupGameV1(
 
 		switch prov {
 		case "screenscraper":
-			g, _, ferr := a.ss.FetchGameV1Upstream(ctx, q, forceRefresh, upstream.PriorityHigh)
+			g, _, mt, ferr := a.ss.FetchGameV1UpstreamWithMatch(ctx, q, forceRefresh, upstream.PriorityHigh)
 			if ferr != nil {
 				if _, isQuota := upstream.IsQuotaCircuitOpen(ferr); isQuota {
 					quotaErr = ferr
@@ -341,9 +354,12 @@ func (a *Aggregator) LookupGameV1(
 			if g != nil {
 				currentGame = g
 				anyFetched = true
+				if mt != "" {
+					matchType = mt
+				}
 				// Full metadata obtained — stop unless caller explicitly requested additional providers.
 				if !hasExplicitOverride {
-					return currentGame, "MISS", nil
+					return currentGame, "MISS", matchType, nil
 				}
 			}
 
@@ -358,6 +374,16 @@ func (a *Aggregator) LookupGameV1(
 				currentGame = g
 				if !hit {
 					anyFetched = true
+				}
+				if matchType == "" {
+					switch {
+					case strings.TrimSpace(q.SHA1) != "":
+						matchType = "sha1"
+					case strings.TrimSpace(q.MD5) != "":
+						matchType = "md5"
+					case strings.TrimSpace(q.CRC32) != "":
+						matchType = "crc32"
+					}
 				}
 				// Always continue after Hasheous so subsequent rich-metadata providers (e.g. IGDB)
 				// can immediately use the resolved igdb_id / steamgriddb_id!
@@ -375,9 +401,16 @@ func (a *Aggregator) LookupGameV1(
 				if !hit {
 					anyFetched = true
 				}
+				if matchType == "" {
+					if q.IGDBID > 0 {
+						matchType = "igdb_id"
+					} else if strings.TrimSpace(q.RomFilename) != "" {
+						matchType = "filename"
+					}
+				}
 				// Full metadata obtained — stop unless caller explicitly requested additional providers.
 				if !hasExplicitOverride {
-					return currentGame, "MISS", nil
+					return currentGame, "MISS", matchType, nil
 				}
 			}
 
@@ -406,15 +439,15 @@ func (a *Aggregator) LookupGameV1(
 		if anyFetched {
 			status = "MISS"
 		}
-		return currentGame, status, nil
+		return currentGame, status, matchType, nil
 	}
 	if quotaErr != nil {
-		return nil, "MISS", quotaErr
+		return nil, "MISS", "", quotaErr
 	}
 	if lastErr != nil {
-		return nil, "MISS", lastErr
+		return nil, "MISS", "", lastErr
 	}
-	return nil, "MISS", nil
+	return nil, "MISS", "", nil
 }
 
 // ServeGameMediaV1 serves cached media for /v1/games/{id}/media/{type}, falling through
@@ -511,6 +544,7 @@ func (a *Aggregator) ServeGameMediaV1(
 	}
 
 	if quotaErr != nil {
+		w.Header().Set("X-RetroCache-Error", "quota_exceeded")
 		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(quotaErr.RetryAfter.Seconds()))))
 		http.Error(w, quotaErr.Error(), http.StatusServiceUnavailable)
 		return

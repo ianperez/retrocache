@@ -74,6 +74,14 @@ type searchResponse struct {
 	HasMore bool           `json:"has_more"`
 }
 
+type searchResponseWithMedia struct {
+	Items   []GameDetailResponse `json:"items"`
+	Limit   int                  `json:"limit"`
+	Offset  int                  `json:"offset"`
+	Total   int64                `json:"total"`
+	HasMore bool                 `json:"has_more"`
+}
+
 type gameJumpResponse struct {
 	Letter string `json:"letter"`
 	Offset int64  `json:"offset"`
@@ -83,11 +91,12 @@ type gameJumpResponse struct {
 func (s *Server) handleGameLookup(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	lq := storage.LookupQuery{
-		SystemSlug:  q.Get("system"),
-		CRC32:       firstNonEmpty(q.Get("crc32"), q.Get("crc")),
-		MD5:         q.Get("md5"),
-		SHA1:        q.Get("sha1"),
-		RomFilename: firstNonEmpty(q.Get("filename"), q.Get("romnom")),
+		SystemSlug:            q.Get("system"),
+		CRC32:                 firstNonEmpty(q.Get("crc32"), q.Get("crc")),
+		MD5:                   q.Get("md5"),
+		SHA1:                  q.Get("sha1"),
+		RomFilename:           firstNonEmpty(q.Get("filename"), q.Get("romnom")),
+		AllowFilenameFallback: parseBoolDefault(q.Get("allow_filename_fallback"), false),
 	}
 	if sz, err := strconv.ParseInt(firstNonEmpty(q.Get("size"), q.Get("romtaille")), 10, 64); err == nil && sz > 0 {
 		lq.RomSize = sz
@@ -114,15 +123,18 @@ func (s *Server) handleGameLookup(w http.ResponseWriter, r *http.Request) {
 	var (
 		game        *storage.Game
 		cacheStatus string
+		matchType   string
 		err         error
 	)
 	if s.agg != nil {
-		game, cacheStatus, err = s.agg.LookupGameV1(r.Context(), lq, allowFetch, forceRefresh, providerOverride)
+		game, cacheStatus, matchType, err = s.agg.LookupGameV1WithMatch(r.Context(), lq, allowFetch, forceRefresh, providerOverride)
 	} else {
-		game, cacheStatus, err = s.ss.LookupGameV1(r.Context(), lq, allowFetch, forceRefresh)
+		game, cacheStatus, matchType, err = s.ss.LookupGameV1WithMatch(r.Context(), lq, allowFetch, forceRefresh)
 	}
+	s.setQuotaHeaders(w)
 	if err != nil {
 		if qErr, ok := upstream.IsQuotaCircuitOpen(err); ok {
+			w.Header().Set("X-RetroCache-Error", "quota_exceeded")
 			writeAPIError(w, http.StatusServiceUnavailable, "quota_exceeded", qErr.Error(), max(1, int64(qErr.RetryAfter.Seconds())))
 			return
 		}
@@ -141,6 +153,9 @@ func (s *Server) handleGameLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("X-RetroCache", cacheStatus)
+	if matchType != "" {
+		w.Header().Set("X-RetroCache-Match", matchType)
+	}
 	writeJSONWithETag(w, r, http.StatusOK, detail)
 }
 
@@ -379,6 +394,34 @@ func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if parseBoolDefault(q.Get("include_media"), false) {
+		ids := make([]int64, len(items))
+		for i := range items {
+			ids[i] = items[i].ID
+		}
+		mediaByGame, err := s.cas.ListGameMediaBatch(r.Context(), ids)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+			return
+		}
+		enriched := make([]GameDetailResponse, len(items))
+		for i := range items {
+			g := items[i]
+			enriched[i] = GameDetailResponse{
+				Game:  &g,
+				Media: buildMediaSummaries(g.ID, mediaByGame[g.ID]),
+			}
+		}
+		writeJSON(w, http.StatusOK, searchResponseWithMedia{
+			Items:   enriched,
+			Limit:   limit,
+			Offset:  offset,
+			Total:   total,
+			HasMore: hasMore,
+		})
+		return
+	}
+
 	writeJSON(w, http.StatusOK, searchResponse{
 		Items:   items,
 		Limit:   limit,
@@ -461,17 +504,35 @@ func splitCSVParam(raw string) []string {
 	return out
 }
 
+func (s *Server) setQuotaHeaders(w http.ResponseWriter) {
+	if s.quota == nil {
+		return
+	}
+	snap := s.quota.Snapshot()
+	if snap.MaxRequestsPerDay > 0 {
+		w.Header().Set("X-RetroCache-Quota-Used", strconv.Itoa(snap.RequestsToday))
+		w.Header().Set("X-RetroCache-Quota-Max", strconv.Itoa(snap.MaxRequestsPerDay))
+	}
+}
+
 func (s *Server) buildGameDetail(r *http.Request, g *storage.Game) (*GameDetailResponse, error) {
 	assets, err := s.cas.ListGameMedia(r.Context(), g.ID)
 	if err != nil {
 		return nil, err
 	}
+	return &GameDetailResponse{
+		Game:  g,
+		Media: buildMediaSummaries(g.ID, assets),
+	}, nil
+}
+
+func buildMediaSummaries(gameID int64, assets []storage.MediaAsset) []GameMediaSummary {
 	mediaList := make([]GameMediaSummary, 0, len(assets))
 	for _, a := range assets {
 		if a.StatusCode != http.StatusOK || a.Blob == nil {
 			continue
 		}
-		urlPath := fmt.Sprintf("/v1/games/%d/media/%s", g.ID, url.PathEscape(a.MediaType))
+		urlPath := fmt.Sprintf("/v1/games/%d/media/%s", gameID, url.PathEscape(a.MediaType))
 		if a.Region != "" {
 			urlPath += "?region=" + url.QueryEscape(a.Region)
 		}
@@ -486,10 +547,7 @@ func (s *Server) buildGameDetail(r *http.Request, g *storage.Game) (*GameDetailR
 			URL:         urlPath,
 		})
 	}
-	return &GameDetailResponse{
-		Game:  g,
-		Media: mediaList,
-	}, nil
+	return mediaList
 }
 
 func firstNonEmpty(vals ...string) string {

@@ -1283,7 +1283,15 @@ func insertRomHashesTx(ctx context.Context, tx *sql.Tx, gameID int64, systemSlug
 // (5) rom_filename+system (only when no strong hash supplied or AllowFilenameFallback,
 // rejecting generic filenames and ambiguous multi-game matches).
 func (s *Store) LookupGame(ctx context.Context, q LookupQuery) (*Game, error) {
-	return lookupGameQueryer(ctx, s.readDB, q)
+	g, _, err := s.LookupGameWithMatch(ctx, q)
+	return g, err
+}
+
+// LookupGameWithMatch behaves identically to LookupGame and additionally returns the canonical
+// match_type ("screenscraper_id", "igdb_id", "steamgriddb_id", "sha1", "md5", "crc32", "filename")
+// describing which precedence step matched.
+func (s *Store) LookupGameWithMatch(ctx context.Context, q LookupQuery) (*Game, string, error) {
+	return lookupGameQueryerWithMatch(ctx, s.readDB, q)
 }
 
 // LookupGamesBatch resolves multiple LookupQueries inside a single read-only SQLite transaction.
@@ -1296,7 +1304,7 @@ func (s *Store) LookupGamesBatch(ctx context.Context, queries []LookupQuery) ([]
 
 	results := make([]*Game, len(queries))
 	for i, q := range queries {
-		g, err := lookupGameQueryer(ctx, tx, q)
+		g, _, err := lookupGameQueryerWithMatch(ctx, tx, q)
 		if err != nil {
 			return nil, err
 		}
@@ -1310,29 +1318,39 @@ type sqlQueryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-func lookupGameQueryer(ctx context.Context, qer sqlQueryer, q LookupQuery) (*Game, error) {
+func lookupGameQueryerWithMatch(ctx context.Context, qer sqlQueryer, q LookupQuery) (*Game, string, error) {
 	sysSlug := strings.ToLower(strings.TrimSpace(q.SystemSlug))
 
 	// 1. Direct provider game IDs (ScreenScraper globally unique; IGDB/SteamGridDB per-system or unique across DB).
 	if q.ScreenScraperID > 0 {
 		g, err := getGameWhereQ(ctx, qer, `WHERE screenscraper_id = ?`, q.ScreenScraperID)
 		if err != nil || g != nil {
-			return g, err
+			if g != nil {
+				return g, "screenscraper_id", nil
+			}
+			return nil, "", err
 		}
 	}
 	if q.IGDBID > 0 {
 		if sysSlug != "" {
 			g, err := getGameWhereQ(ctx, qer, `WHERE system_slug = ? AND igdb_id = ?`, sysSlug, q.IGDBID)
 			if err != nil || g != nil {
-				return g, err
+				if g != nil {
+					return g, "igdb_id", nil
+				}
+				return nil, "", err
 			}
 		} else {
 			gid, err := findUniqueGameID(ctx, qer, `SELECT id FROM games WHERE igdb_id = ? LIMIT 2`, q.IGDBID)
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			if gid > 0 {
-				return getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+				g, err := getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+				if g != nil {
+					return g, "igdb_id", nil
+				}
+				return nil, "", err
 			}
 		}
 	}
@@ -1340,15 +1358,22 @@ func lookupGameQueryer(ctx context.Context, qer sqlQueryer, q LookupQuery) (*Gam
 		if sysSlug != "" {
 			g, err := getGameWhereQ(ctx, qer, `WHERE system_slug = ? AND steamgriddb_id = ?`, sysSlug, q.SteamGridDBID)
 			if err != nil || g != nil {
-				return g, err
+				if g != nil {
+					return g, "steamgriddb_id", nil
+				}
+				return nil, "", err
 			}
 		} else {
 			gid, err := findUniqueGameID(ctx, qer, `SELECT id FROM games WHERE steamgriddb_id = ? LIMIT 2`, q.SteamGridDBID)
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			if gid > 0 {
-				return getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+				g, err := getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+				if g != nil {
+					return g, "steamgriddb_id", nil
+				}
+				return nil, "", err
 			}
 		}
 	}
@@ -1362,10 +1387,14 @@ func lookupGameQueryer(ctx context.Context, qer sqlQueryer, q LookupQuery) (*Gam
 	if sha1 != "" {
 		gid, err := findUniqueGameID(ctx, qer, `SELECT DISTINCT game_id FROM rom_hashes WHERE sha1 = ? LIMIT 2`, sha1)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if gid > 0 {
-			return getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+			g, err := getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+			if g != nil {
+				return g, "sha1", nil
+			}
+			return nil, "", err
 		}
 	}
 
@@ -1373,10 +1402,14 @@ func lookupGameQueryer(ctx context.Context, qer sqlQueryer, q LookupQuery) (*Gam
 	if md5 != "" {
 		gid, err := findUniqueGameID(ctx, qer, `SELECT DISTINCT game_id FROM rom_hashes WHERE md5 = ? LIMIT 2`, md5)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if gid > 0 {
-			return getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+			g, err := getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+			if g != nil {
+				return g, "md5", nil
+			}
+			return nil, "", err
 		}
 	}
 
@@ -1403,10 +1436,14 @@ func lookupGameQueryer(ctx context.Context, qer sqlQueryer, q LookupQuery) (*Gam
 			`, crc)
 		}
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if gid > 0 {
-			return getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+			g, err := getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+			if g != nil {
+				return g, "crc32", nil
+			}
+			return nil, "", err
 		}
 	}
 
@@ -1429,14 +1466,18 @@ func lookupGameQueryer(ctx context.Context, qer sqlQueryer, q LookupQuery) (*Gam
 			`, fname, sysSlug)
 		}
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if gid > 0 {
-			return getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+			g, err := getGameWhereQ(ctx, qer, `WHERE id = ?`, gid)
+			if g != nil {
+				return g, "filename", nil
+			}
+			return nil, "", err
 		}
 	}
 
-	return nil, nil
+	return nil, "", nil
 }
 
 // findUniqueGameID returns the matched game_id only if there is exactly 1 distinct matching game.

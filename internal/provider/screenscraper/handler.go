@@ -906,6 +906,7 @@ func (s *Service) serveBlobResponse(
 func (s *Service) streamMediaPassthrough(w http.ResponseWriter, r *http.Request, targetURL string) {
 	if err := s.quota.Allow(upstream.PriorityHigh); err != nil {
 		if qErr, ok := upstream.IsQuotaCircuitOpen(err); ok {
+			w.Header().Set("X-RetroCache-Error", "quota_exceeded")
 			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(qErr.RetryAfter.Seconds()))))
 			http.Error(w, qErr.Error(), http.StatusServiceUnavailable)
 			return
@@ -935,6 +936,18 @@ func (s *Service) LookupGameV1(
 	allowFetch bool,
 	forceRefresh bool,
 ) (*storage.Game, string, error) {
+	game, status, _, err := s.LookupGameV1WithMatch(ctx, q, allowFetch, forceRefresh)
+	return game, status, err
+}
+
+// LookupGameV1WithMatch behaves like LookupGameV1 and also reports the canonical match_type
+// ("screenscraper_id", "igdb_id", "steamgriddb_id", "sha1", "md5", "crc32", "filename").
+func (s *Service) LookupGameV1WithMatch(
+	ctx context.Context,
+	q storage.LookupQuery,
+	allowFetch bool,
+	forceRefresh bool,
+) (*storage.Game, string, string, error) {
 	now := s.nowFunc()
 	if q.SystemSlug != "" {
 		if resolved, ok := s.systems.ResolveSlug(q.SystemSlug); ok {
@@ -951,9 +964,9 @@ func (s *Service) LookupGameV1(
 	}
 
 	if !forceRefresh {
-		game, err := s.store.LookupGame(ctx, q)
+		game, matchType, err := s.store.LookupGameWithMatch(ctx, q)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		if game != nil {
 			fresh := storage.IsFresh(game.SystemSlug, game.ReleaseDate, game.UpdatedAt, now, s.cfg)
@@ -963,20 +976,20 @@ func (s *Service) LookupGameV1(
 					ck := buildNormalizedCacheKey("screenscraper", "jeuInfos", vals, "json")
 					s.enqueueJeuInfosSWR(ck, vals, "json")
 				}
-				return game, "HIT", nil
+				return game, "HIT", matchType, nil
 			}
 		}
 	}
 
 	if !allowFetch || !s.cfg.HasServerScreenScraperCreds() {
-		return nil, "MISS", nil
+		return nil, "MISS", "", nil
 	}
 
-	game, _, err := s.FetchGameV1Upstream(ctx, q, forceRefresh, upstream.PriorityHigh)
+	game, _, matchType, err := s.FetchGameV1UpstreamWithMatch(ctx, q, forceRefresh, upstream.PriorityHigh)
 	if err != nil {
-		return nil, "MISS", err
+		return nil, "MISS", "", err
 	}
-	return game, "MISS", nil
+	return game, "MISS", matchType, nil
 }
 
 // FetchGameV1Upstream executes a ScreenScraper jeuInfos lookup for unified /v1/* callers,
@@ -988,35 +1001,83 @@ func (s *Service) FetchGameV1Upstream(
 	forceRefresh bool,
 	prio upstream.Priority,
 ) (*storage.Game, bool, error) {
+	g, negHit, _, err := s.FetchGameV1UpstreamWithMatch(ctx, q, forceRefresh, prio)
+	return g, negHit, err
+}
+
+// FetchGameV1UpstreamWithMatch executes a ScreenScraper jeuInfos lookup and also reports the
+// verified match_type (comparing caller hashes against ScreenScraper's returned ROM list so a
+// filename match is never misreported as an MD5/SHA1/CRC32 hash match).
+func (s *Service) FetchGameV1UpstreamWithMatch(
+	ctx context.Context,
+	q storage.LookupQuery,
+	forceRefresh bool,
+	prio upstream.Priority,
+) (*storage.Game, bool, string, error) {
 	if s == nil || !s.cfg.HasServerScreenScraperCreds() {
-		return nil, false, nil
+		return nil, false, "", nil
 	}
 	vals := s.lookupQueryToSSValues(q)
 	if len(vals) == 0 {
-		return nil, false, nil
+		return nil, false, "", nil
 	}
 	ck := buildNormalizedCacheKey("screenscraper", "jeuInfos", vals, "json")
 
 	// Respect non-expired negative 404 cache unless explicitly refreshing.
 	if !forceRefresh {
 		if raw, err := s.store.GetRawResponse(ctx, ck); err == nil && raw != nil && raw.StatusCode == http.StatusNotFound && !raw.IsExpired(s.nowFunc()) {
-			return nil, true, nil
+			return nil, true, "", nil
 		}
 	}
 
 	raw, err := s.fetchAndCacheJeuInfos(ctx, ck, vals, "json", prio)
 	if err != nil {
-		return nil, false, err
+		return nil, false, "", err
 	}
 	if raw.StatusCode == http.StatusOK && raw.GameID != nil {
 		g, err := s.store.GetGameByID(ctx, *raw.GameID)
-		return g, false, err
+		return g, false, inferUpstreamMatchType(q, raw.Body), err
 	}
 	if raw.StatusCode == http.StatusOK {
-		g, err := s.store.LookupGame(ctx, q)
-		return g, false, err
+		g, matchType, err := s.store.LookupGameWithMatch(ctx, q)
+		if matchType == "" {
+			matchType = inferUpstreamMatchType(q, raw.Body)
+		}
+		return g, false, matchType, err
 	}
-	return nil, false, nil
+	return nil, false, "", nil
+}
+
+func inferUpstreamMatchType(q storage.LookupQuery, payload []byte) string {
+	if q.ScreenScraperID > 0 {
+		return "screenscraper_id"
+	}
+	qSHA1 := storage.NormalizeHexLower(q.SHA1)
+	qMD5 := storage.NormalizeHexLower(q.MD5)
+	qCRC := storage.NormalizeCRC32(q.CRC32)
+	if len(payload) > 0 {
+		if env, err := ParseEnvelope(payload, "json"); err == nil && env != nil && env.Response.Jeu != nil {
+			for _, rom := range env.Response.Jeu.Roms {
+				if qSHA1 != "" && storage.NormalizeHexLower(rom.EffectiveSHA1()) == qSHA1 {
+					return "sha1"
+				}
+			}
+			for _, rom := range env.Response.Jeu.Roms {
+				if qMD5 != "" && storage.NormalizeHexLower(rom.EffectiveMD5()) == qMD5 {
+					return "md5"
+				}
+			}
+			for _, rom := range env.Response.Jeu.Roms {
+				if qCRC != "" && storage.NormalizeCRC32(rom.EffectiveCRC()) == qCRC {
+					return "crc32"
+				}
+			}
+		}
+	}
+	if strings.TrimSpace(q.RomFilename) != "" {
+		return "filename"
+	}
+	return ""
 }
 
 // EnqueueV1SWR queues a stale-while-revalidate refresh for a mutable game when ScreenScraper creds exist.

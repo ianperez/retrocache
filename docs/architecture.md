@@ -79,7 +79,7 @@ RetroCache embeds pure-Go SQLite (`modernc.org/sqlite`, `CGO_ENABLED=0`) using *
 
 | Table | Purpose |
 |---|---|
-| `systems` | 81 built-in systems seeded from [systems_map.yaml](../internal/config/systems_map.yaml) plus auto-provisioned `ss-<id>` entries. |
+| `systems` | 104 built-in systems seeded from [systems_map.yaml](../internal/config/systems_map.yaml) plus auto-provisioned `ss-<id>` entries. |
 | `games` | Canonical deduplicated game records with per-system unique external IDs (`screenscraper_id`, `igdb_id`, `steamgriddb_id`, `launchbox_id`), `sort_title` (ignoring leading `"The "` for alphabetical browse/jump), `normalized_title`, canonical `release_type`, and `field_sources_json`. |
 | `game_alt_titles` | Indexed `(system_slug, normalized_title)` alternate-title lookup table (`ON DELETE CASCADE`) for deterministic regional/alias merge matching. |
 | `games_fts` | FTS5 virtual table synchronized via triggers across `canonical_title`, `alt_titles`, and `description`. |
@@ -191,7 +191,7 @@ On `SIGINT` or `SIGTERM`, `cmd/retrocache/main.go` executes a deterministic 4-st
 |---|---|
 | `cmd/retrocache` | Cobra CLI entrypoint (`serve`, `stats`, `import`, `snapshot`, `prewarm`, `ca`, `healthcheck`, `version`) and lifecycle wiring. |
 | `internal/api` | Main `:8080` HTTP router, `/v1/*` handlers, CORS, admin auth, ETag helpers, panic recovery, redacted access logging. |
-| `internal/config` | Defaults, YAML + `RETROCACHE_*` loading/normalization/validation, 81-system registry (`systems_map.yaml`), media alias tables. |
+| `internal/config` | Defaults, YAML + `RETROCACHE_*` loading/normalization/validation, 104-system registry (`systems_map.yaml`), media alias tables. |
 | `internal/logging` | Structured `slog` setup and secret redaction (URLs, Bearer tokens, form-encoded secrets, JSON fields, `devdebugpassword`). |
 | `internal/mitm` | Local Root CA & leaf minter (`ca.go`), dispatcher (`dispatcher.go`), Mode 1 CONNECT proxy (`connect_proxy.go`), Mode 2 DNS-TLS (`tls_listener.go`), ordered lifecycle `Manager` (`manager.go`). |
 | `internal/prewarm` | LaunchBox, Libretro/No-Intro/Redump (`.dat`/`.zip`/`.rdb`), and ES-DE/Skyscraper importers; `.tar.zst` snapshot export/import; `PriorityLow` trickle manager. |

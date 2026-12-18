@@ -50,6 +50,9 @@ JSON API errors use a consistent envelope:
 | `X-RetroCache` | `MISS` | Fetched live from upstream provider(s) (or not found when `fetch=false`). |
 | `X-RetroCache` | `BYPASS` | Media streamed directly from upstream without caching (category `enabled: false` or file > `max_file_bytes`). |
 | `X-RetroCache-Refresh` | `COOLDOWN` | Emitted on `/api2/jeuInfos.php` when a `?refresh=true` request fell within `server.refresh_cooldown`. *(On `/v1/games/lookup`, cooldown silently clears `forceRefresh` without emitting this header.)* |
+| `X-RetroCache-Match` | `screenscraper_id`, `igdb_id`, `steamgriddb_id`, `sha1`, `md5`, `crc32`, `filename` | Emitted on `GET /v1/games/lookup` to indicate which precedence step matched (kept in a header so `/v1/games/lookup` and `/v1/games/{id}` share identical JSON & `ETag`s). |
+| `X-RetroCache-Quota-Used` / `X-RetroCache-Quota-Max` | integer | Emitted on `GET /v1/games/lookup` when ScreenScraper daily quota limits are known. |
+| `X-RetroCache-Error` | `quota_exceeded` | Emitted on `503 Service Unavailable` responses caused by the upstream quota circuit breaker so clients can distinguish quota exhaustion from transient proxy `503`s. |
 
 ### `ETag`, `Cache-Control` & Conditional Requests
 
@@ -60,7 +63,7 @@ JSON API errors use a consistent envelope:
 
 ### CORS & Admin Authentication
 
-- **CORS** (`server.cors_allowed_origins`): Emits `Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, If-None-Match`, and `Access-Control-Expose-Headers: ETag, X-RetroCache, X-RetroCache-Refresh, Retry-After`.
+- **CORS** (`server.cors_allowed_origins`): Emits `Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, If-None-Match`, and `Access-Control-Expose-Headers: ETag, X-RetroCache, X-RetroCache-Refresh, X-RetroCache-Match, X-RetroCache-Quota-Used, X-RetroCache-Quota-Max, X-RetroCache-Error, Retry-After`.
 - **Admin Authentication (`/v1/admin/*`)**: Supply `X-API-Key: <key>` or `Authorization: Bearer <key>` matching `server.api_key`.
   - If `server.api_key` is empty, **all** `/v1/admin/*` endpoints (including read-only `GET` routes) return **`403 Forbidden`** (`admin_disabled`).
   - If the header is missing or invalid, they return **`401 Unauthorized`** (`unauthorized`).
@@ -73,7 +76,7 @@ JSON API errors use a consistent envelope:
 
 - **`GET /v1/health`** — Probes SQLite (`200 OK` with `{"status":"ok","database":"ok","timestamp":...}`, or `503 Service Unavailable` when degraded).
 - **`GET /v1/stats`** — Returns running `version`, storage counts/sizes (`games_count`, `rom_hashes_count`, `media_blobs_count`, per-category bytes, and per-source breakdowns `games_by_source`, `rom_hashes_by_source`, `media_assets_by_source`), ScreenScraper `quota` snapshot, per-provider `providers` status, active `prewarm` job status, and non-sensitive `mitm` status (never leaks filesystem paths or `upstream_dns`).
-- **`GET /v1/systems`** — Returns all registered canonical systems (81 built-in systems with ScreenScraper IDs, IGDB platform IDs, LaunchBox names, and Libretro aliases). Supports `ETag` / `304`.
+- **`GET /v1/systems`** — Returns all registered canonical systems (104 built-in systems with ScreenScraper IDs, IGDB platform IDs, LaunchBox names, ES-DE aliases, and Libretro aliases). Supports `ETag` / `304`.
 - **`GET /v1/ca.crt`** — Downloads the public MITM Root CA PEM (`application/x-pem-file`) when `mitm.enabled: true`. Returns **`404 Not Found`** when MITM is disabled.
 
 ### Browse Catalog (`GET /v1/games`)
@@ -124,7 +127,8 @@ Looks up a single game in the canonical cache and optionally fetches missing met
 | `sha1` | — | `""` | ROM SHA-1 hex digest. |
 | `md5` | — | `""` | ROM MD5 hex digest. |
 | `crc32` | `crc` | `""` | ROM CRC32 hex digest. |
-| `filename` | `romnom` | `""` | ROM filename (fallback only when no strong hash is supplied). |
+| `filename` | `romnom` | `""` | ROM filename (fallback when no strong hash is supplied, or when `allow_filename_fallback=true`). |
+| `allow_filename_fallback` | — | `false` | Set `true` to fall back to unique non-generic local filename matching when a supplied hash misses cache. |
 | `size` | `romtaille` | `0` | ROM file size in bytes. |
 | `screenscraper_id` | `jeuid` | `0` | Exact ScreenScraper game ID. |
 | `igdb_id` | — | `0` | Exact IGDB game ID. |
@@ -206,6 +210,7 @@ Searches `canonical_title`, `alt_titles`, and `description` via SQLite FTS5 (`ga
 | `system` | `""` | Optional system slug/alias filter. |
 | `release_type` | `""` | Optional exact canonical release type filter (`official`, `rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, `bios`). Invalid values return `400 Bad Request` (`invalid_release_type`). Takes precedence over `hide_unofficial`. |
 | `hide_unofficial` | `false` | Set `true` to exclude unofficial classifications (`rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, `bios`). |
+| `include_media` | `false` | Set `true` to embed each item's cached `"media": [...]` summary array (using a single batched SQL query). |
 | `limit` | `25` | Clamped to `1..200`. |
 | `offset` | `0` | Non-negative pagination offset. |
 

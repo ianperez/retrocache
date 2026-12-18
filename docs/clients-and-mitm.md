@@ -3,6 +3,7 @@
 RetroCache supports both **native API clients** and **unmodified legacy scrapers** (ES-DE, Skyscraper, Skraper, Batocera, RetroBat) that hardcode `https://api.screenscraper.fr`.
 
 - [Choosing an Integration Mode](#choosing-an-integration-mode)
+- [Native ES-DE RetroCache Scraper](#native-es-de-retrocache-scraper)
 - [Root CA Management & Client Trust](#root-ca-management--client-trust)
   - [Initializing & Downloading the Root CA](#initializing--downloading-the-root-ca)
   - [Installing `retrocache-ca.crt` on Clients](#installing-retrocache-cacrt-on-clients)
@@ -17,13 +18,44 @@ RetroCache supports both **native API clients** and **unmodified legacy scrapers
 
 | Mode | Best For | Client Changes Required | Extra Infrastructure |
 |---|---|---|---|
-| **Native `/v1/*` REST API** | Custom frontends (e.g. RetroShelf), scripts, batch tools | Target `http(s)://<retrocache>/v1/...` | None |
+| **Native `/v1/*` REST API** | Native ES-DE integration (`feat/retrocache-scraper`), custom frontends, scripts, batch tools | Target `http(s)://<retrocache>/v1/...` | None |
 | **Direct ScreenScraper Reverse Proxy** | Forked/configurable scrapers that allow a custom ScreenScraper base URL | Point API base URL to `http(s)://<retrocache>/api2` | None |
 | **MITM Mode 1 (`CONNECT :8888`)** | Unmodified scrapers on PC, Linux, Steam Deck, macOS, Windows | Trust `retrocache-ca.crt` + set `HTTP_PROXY` & `HTTPS_PROXY` | None |
 | **MITM Mode 2 (DNS-Override TLS `:8443`)** | Handhelds / consoles with no proxy settings | Trust `retrocache-ca.crt` | Pi-hole / AdGuard Home / router local DNS overrides + host port `443 -> 8443` |
 
 > [!IMPORTANT]
 > **MITM mode is disabled by default (`mitm.enabled: false`).** When disabled, no CA private key is created, no MITM ports are bound, and `GET /v1/ca.crt` returns `404`.
+
+---
+
+## Native ES-DE RetroCache Scraper
+
+When running an ES-DE build with the native **RetroCache** scraper (`feat/retrocache-scraper`), you can scrape directly against RetroCache's `/v1/*` REST API over plain LAN HTTP or your own reverse-proxy HTTPS **without enabling MITM or installing a custom Root CA**.
+
+### Configuration in ES-DE
+
+1. Open **Main Menu → Scraper**.
+2. Set **SCRAPE FROM** to **RETROCACHE**.
+3. Open **ACCOUNT SETTINGS** and configure:
+   - **RETROCACHE SERVER URL**: Base URL of your RetroCache instance (for example `http://192.168.1.40:8080` or `https://retrocache.example.com`). Trailing slashes are trimmed automatically.
+   - **FETCH UPSTREAM ON CACHE MISS**:
+     - **On (default)**: Passes `fetch=true` on automatic `/v1/games/lookup` misses and downloads missing enabled media types on demand for the accepted game via `/v1/games/{id}/media/{type}?region=...&fetch=true` (falling back through RetroCache's configured upstream providers: ScreenScraper, Hasheous, IGDB, SteamGridDB).
+     - **Off (cache-only)**: Passes `fetch=false` and serves strictly from RetroCache's local SQLite catalog and MediaCAS blobs — zero upstream API calls or quota usage.
+4. Select your systems and content types as usual (all ES-DE media slots and ratings are supported) and press **START**.
+
+Equivalent `es_settings.xml` keys:
+
+```xml
+<string name="Scraper" value="retrocache" />
+<string name="ScraperRetroCacheURL" value="http://192.168.1.40:8080" />
+<bool name="ScraperRetroCacheFetchUpstream" value="true" />
+```
+
+### How It Works
+
+- **Automatic mode**: Calculates the ROM MD5 hash (respecting ES-DE's `ScraperSearchFileHash` and max file size settings) and queries `GET /v1/games/lookup?system=...&md5=...&filename=...&size=...&allow_filename_fallback=true&fetch=...`. Exact hash matches (`X-RetroCache-Match: md5|sha1|crc32`) are marked as verified hash hits; if lookup returns `404`, ES-DE automatically falls back to `GET /v1/games/search?q=...&system=...&limit=7&include_media=true` (expanding arcade MAME short names via `mamenames.xml`).
+- **Interactive / Refine Search mode**: Queries `GET /v1/games/search?q=...&system=...&limit=7&include_media=true` and previews **cached-only** thumbnails so scrolling through candidates never triggers upstream fetch storms. On-demand `?fetch=true` media downloads only occur after you accept a game.
+- **Progress & Quota Display**: Displays `RETROCACHE: HIT` / `SYNTHETIC` / `MISS` (plus upstream `used/max` counters when ScreenScraper quota data is present) and surfaces `503` `X-RetroCache-Error: quota_exceeded` cleanly as a quota-reached pause.
 
 ---
 

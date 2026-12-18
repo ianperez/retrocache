@@ -80,7 +80,7 @@ RetroCache embeds pure-Go SQLite (`modernc.org/sqlite`, `CGO_ENABLED=0`) using *
 | Table | Purpose |
 |---|---|
 | `systems` | 81 built-in systems seeded from [systems_map.yaml](../internal/config/systems_map.yaml) plus auto-provisioned `ss-<id>` entries. |
-| `games` | Canonical deduplicated game records with per-system unique external IDs (`screenscraper_id`, `igdb_id`, `steamgriddb_id`, `launchbox_id`), `normalized_title`, canonical `release_type`, and `field_sources_json`. |
+| `games` | Canonical deduplicated game records with per-system unique external IDs (`screenscraper_id`, `igdb_id`, `steamgriddb_id`, `launchbox_id`), `sort_title` (ignoring leading `"The "` for alphabetical browse/jump), `normalized_title`, canonical `release_type`, and `field_sources_json`. |
 | `game_alt_titles` | Indexed `(system_slug, normalized_title)` alternate-title lookup table (`ON DELETE CASCADE`) for deterministic regional/alias merge matching. |
 | `games_fts` | FTS5 virtual table synchronized via triggers across `canonical_title`, `alt_titles`, and `description`. |
 | `rom_hashes` | CRC32 / MD5 / SHA-1 / filename / size indexes linking multiple regional ROM variants to a single canonical `games.id`. |
@@ -88,7 +88,7 @@ RetroCache embeds pure-Go SQLite (`modernc.org/sqlite`, `CGO_ENABLED=0`) using *
 | `media_blobs` | Content-addressed binary metadata (`sha256`, `media_category`, `content_type`, `size_bytes`, `last_accessed_at`, `access_count`). |
 | `media_assets` | Maps `(game_id, media_type, region, source)` to `media_blobs.sha256` (including negative `404` media markers). |
 | `provider_state` | Persisted quota counters and circuit-breaker state across restarts (always excluded from snapshots). |
-| `schema_migrations` | Tracks SQL migrations (`001_initial.sql`, `003_per_system_provider_ids.sql`, `004_games_browse_indexes.sql`, `005_release_type.sql`, `006_game_alt_titles.sql`) and Go data migrations (`go_002_backfill_normalized_title`, `go_005_backfill_release_type`, `go_006_backfill_alt_titles_and_dedup`). |
+| `schema_migrations` | Tracks SQL migrations (`001_initial.sql`, `003_per_system_provider_ids.sql`, `004_games_browse_indexes.sql`, `005_release_type.sql`, `006_game_alt_titles.sql`, `007_source_stats_indexes.sql`, `008_sort_title.sql`) and Go data migrations (`go_002_backfill_normalized_title`, `go_005_backfill_release_type`, `go_006_backfill_alt_titles_and_dedup`). |
 
 - **Per-system provider IDs (`003_per_system_provider_ids.sql`)**: `igdb_id` and `steamgriddb_id` uniqueness is scoped per `(system_slug, <id>)` so multi-platform titles (e.g. *Chrono Trigger* on SNES, PS1, and NDS) coexist cleanly as distinct canonical games.
 - **Batched `HitFlusher`**: Cache hits increment in-memory counters and flush asynchronously to SQLite every `storage.hit_flush_interval` (default `5s`), eliminating write contention on hot read paths.

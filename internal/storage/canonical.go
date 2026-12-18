@@ -119,12 +119,15 @@ type ProviderState struct {
 
 // StorageStats aggregates database and media storage metrics for /v1/stats.
 type StorageStats struct {
-	GamesCount            int64            `json:"games_count"`
-	RomHashesCount        int64            `json:"rom_hashes_count"`
-	RawResponsesCount     int64            `json:"raw_responses_count"`
-	RawResponseHitsTotal  int64            `json:"raw_response_hits_total"`
-	MediaBlobsCount       int64            `json:"media_blobs_count"`
-	MediaBytesByCategory  map[string]int64 `json:"media_bytes_by_category"`
+	GamesCount           int64            `json:"games_count"`
+	RomHashesCount       int64            `json:"rom_hashes_count"`
+	RawResponsesCount    int64            `json:"raw_responses_count"`
+	RawResponseHitsTotal int64            `json:"raw_response_hits_total"`
+	MediaBlobsCount      int64            `json:"media_blobs_count"`
+	MediaBytesByCategory map[string]int64 `json:"media_bytes_by_category"`
+	GamesBySource        map[string]int64 `json:"games_by_source"`
+	RomHashesBySource    map[string]int64 `json:"rom_hashes_by_source"`
+	MediaAssetsBySource  map[string]int64 `json:"media_assets_by_source"`
 }
 
 const (
@@ -151,6 +154,68 @@ type GameListFilter struct {
 	SystemSlug     string
 	ReleaseType    string
 	HideUnofficial bool
+}
+
+// ErrInvalidJumpLetter is returned by FindLetterOffsetFiltered when letter is not "#" or ASCII A-Z.
+var ErrInvalidJumpLetter = errors.New("storage: jump letter must be '#' or ASCII A-Z")
+
+const unofficialReleaseTypesSQL = `'rom_hack', 'homebrew', 'unlicensed', 'prototype', 'demo', 'bios'`
+
+type normalizedGameListFilter struct {
+	systemSlug     string
+	releaseType    string
+	hideUnofficial bool
+}
+
+func normalizeGameListFilter(f GameListFilter) normalizedGameListFilter {
+	nf := normalizedGameListFilter{
+		systemSlug: strings.ToLower(strings.TrimSpace(f.SystemSlug)),
+	}
+	if rt, ok := NormalizeReleaseType(f.ReleaseType); ok && rt != "" {
+		nf.releaseType = rt
+	} else if f.HideUnofficial {
+		nf.hideUnofficial = true
+	}
+	return nf
+}
+
+// ComputeSortTitle strips a leading English "The " article (case-insensitive) when followed
+// by non-whitespace text so titles like "The Legend of Zelda" sort under "L" while preserving
+// canonical_title for display and leaving standalone "The" untouched.
+func ComputeSortTitle(title string) string {
+	if len(title) > 4 && strings.EqualFold(title[:4], "the ") {
+		rest := strings.TrimLeft(title[4:], " \t")
+		if strings.TrimSpace(rest) != "" {
+			return rest
+		}
+	}
+	return title
+}
+
+// NormalizeJumpLetter validates and normalizes a catalog jump target ("#" or single ASCII letter A-Z).
+// Checking byte length before ASCII case-folding prevents Unicode equivalents (e.g. U+017F, U+212A)
+// from passing validation.
+func NormalizeJumpLetter(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) != 1 {
+		return "", false
+	}
+	b := s[0]
+	switch {
+	case b == '#':
+		return "#", true
+	case b >= 'a' && b <= 'z':
+		return string(b - ('a' - 'A')), true
+	case b >= 'A' && b <= 'Z':
+		return string(b), true
+	default:
+		return "", false
+	}
+}
+
+type sqlQueryRunner interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 var (
@@ -907,15 +972,16 @@ func insertGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle
 	}
 	pfJSON, _ := json.Marshal(provFetched)
 
+	sortTitle := ComputeSortTitle(in.CanonicalTitle)
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO games (
-			system_slug, canonical_title, normalized_title, alt_titles_json, alt_titles_text,
+			system_slug, canonical_title, sort_title, normalized_title, alt_titles_json, alt_titles_text,
 			description, release_date, developer, publisher, genres_json, players, rating, region, release_type,
 			screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
 			source_priority, field_sources_json, provider_fetched_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		in.SystemSlug, in.CanonicalTitle, normTitle, string(altJSON), altText,
+		in.SystemSlug, in.CanonicalTitle, sortTitle, normTitle, string(altJSON), altText,
 		in.Description, nullStr(in.ReleaseDate), nullStr(in.Developer), nullStr(in.Publisher),
 		string(genresJSON), nullStr(in.Players), in.Rating, nullStr(in.Region), inRT,
 		in.ScreenScraperID, in.LaunchBoxID, in.IGDBID, in.SteamGridDBID,
@@ -1154,14 +1220,14 @@ func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertG
 
 	_, err := tx.ExecContext(ctx, `
 		UPDATE games SET
-			canonical_title = ?, normalized_title = ?, alt_titles_json = ?, alt_titles_text = ?,
+			canonical_title = ?, sort_title = ?, normalized_title = ?, alt_titles_json = ?, alt_titles_text = ?,
 			description = ?, release_date = ?, developer = ?, publisher = ?, genres_json = ?,
 			players = ?, rating = ?, region = ?, release_type = ?,
 			screenscraper_id = ?, launchbox_id = ?, igdb_id = ?, steamgriddb_id = ?,
 			source_priority = ?, field_sources_json = ?, provider_fetched_at = ?, updated_at = ?
 		WHERE id = ?
 	`,
-		cur.CanonicalTitle, cur.NormalizedTitle, string(altJSON), altText,
+		cur.CanonicalTitle, ComputeSortTitle(cur.CanonicalTitle), cur.NormalizedTitle, string(altJSON), altText,
 		cur.Description, nullStr(cur.ReleaseDate), nullStr(cur.Developer), nullStr(cur.Publisher),
 		string(genresJSON), nullStr(cur.Players), cur.Rating, nullStr(cur.Region), cur.ReleaseType,
 		cur.ScreenScraperID, cur.LaunchBoxID, cur.IGDBID, cur.SteamGridDBID,
@@ -1437,21 +1503,89 @@ func (s *Store) SearchGames(ctx context.Context, rawQuery, systemSlug string, li
 // damping (0.65x + 0.5) to unofficial releases so official titles naturally outrank ROM hacks while
 // exact hack queries still rank at the top.
 func (s *Store) SearchGamesFiltered(ctx context.Context, rawQuery string, filter GameListFilter, limit, offset int) ([]Game, bool, error) {
-	if limit < 1 {
-		limit = 25
-	}
-	if limit > 100 {
-		limit = 100
-	}
-	if offset < 0 {
-		offset = 0
-	}
+	limit, offset = clampListWindow(limit, offset)
 	ftsQuery := BuildSafeFTSQuery(rawQuery)
 	if ftsQuery == "" {
 		return []Game{}, false, nil
 	}
+	items, err := querySearchGames(ctx, s.readDB, rawQuery, ftsQuery, normalizeGameListFilter(filter), limit+1, offset)
+	if err != nil {
+		return nil, false, err
+	}
+	hasMore := false
+	if len(items) > limit {
+		hasMore = true
+		items = items[:limit]
+	}
+	return items, hasMore, nil
+}
 
-	probeLimit := limit + 1
+// CountSearchGamesFiltered returns the total number of canonical games matching an FTS5 query and filter.
+func (s *Store) CountSearchGamesFiltered(ctx context.Context, rawQuery string, filter GameListFilter) (int64, error) {
+	ftsQuery := BuildSafeFTSQuery(rawQuery)
+	if ftsQuery == "" {
+		return 0, nil
+	}
+	return countSearchGamesFilteredQuery(ctx, s.readDB, ftsQuery, normalizeGameListFilter(filter))
+}
+
+// SearchGamesFilteredWithTotal executes weighted FTS5 ranked search alongside an exact total count
+// inside a single read-only WAL transaction so items, total, and has_more share one snapshot.
+func (s *Store) SearchGamesFilteredWithTotal(ctx context.Context, rawQuery string, filter GameListFilter, limit, offset int) ([]Game, int64, bool, error) {
+	limit, offset = clampListWindow(limit, offset)
+	ftsQuery := BuildSafeFTSQuery(rawQuery)
+	if ftsQuery == "" {
+		return []Game{}, 0, false, nil
+	}
+	nf := normalizeGameListFilter(filter)
+
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer tx.Rollback()
+
+	total, err := countSearchGamesFilteredQuery(ctx, tx, ftsQuery, nf)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if total == 0 || int64(offset) >= total {
+		return []Game{}, total, false, nil
+	}
+
+	items, err := querySearchGames(ctx, tx, rawQuery, ftsQuery, nf, limit, offset)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	hasMore := int64(offset)+int64(len(items)) < total
+	return items, total, hasMore, nil
+}
+
+func countSearchGamesFilteredQuery(ctx context.Context, q sqlQueryRunner, ftsQuery string, nf normalizedGameListFilter) (int64, error) {
+	var (
+		sb   strings.Builder
+		args []any
+	)
+	sb.WriteString(`SELECT COUNT(1) FROM games_fts JOIN games g ON g.id = games_fts.rowid WHERE games_fts MATCH ?`)
+	args = append(args, ftsQuery)
+	if nf.systemSlug != "" {
+		sb.WriteString(` AND g.system_slug = ?`)
+		args = append(args, nf.systemSlug)
+	}
+	if nf.releaseType != "" {
+		sb.WriteString(` AND g.release_type = ?`)
+		args = append(args, nf.releaseType)
+	} else if nf.hideUnofficial {
+		sb.WriteString(` AND g.release_type NOT IN (` + unofficialReleaseTypesSQL + `)`)
+	}
+	var total int64
+	if err := q.QueryRowContext(ctx, sb.String(), args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+func querySearchGames(ctx context.Context, q sqlQueryRunner, rawQuery, ftsQuery string, nf normalizedGameListFilter, limit, offset int) ([]Game, error) {
 	var (
 		sb   strings.Builder
 		args []any
@@ -1464,15 +1598,15 @@ func (s *Store) SearchGamesFiltered(ctx context.Context, rawQuery string, filter
 		WHERE games_fts MATCH ?`)
 	args = append(args, ftsQuery)
 
-	if sys := strings.ToLower(strings.TrimSpace(filter.SystemSlug)); sys != "" {
+	if nf.systemSlug != "" {
 		sb.WriteString(` AND g.system_slug = ?`)
-		args = append(args, sys)
+		args = append(args, nf.systemSlug)
 	}
-	if rt, ok := NormalizeReleaseType(filter.ReleaseType); ok && rt != "" {
+	if nf.releaseType != "" {
 		sb.WriteString(` AND g.release_type = ?`)
-		args = append(args, rt)
-	} else if filter.HideUnofficial {
-		sb.WriteString(` AND g.release_type NOT IN ('rom_hack', 'homebrew', 'unlicensed', 'prototype', 'demo', 'bios')`)
+		args = append(args, nf.releaseType)
+	} else if nf.hideUnofficial {
+		sb.WriteString(` AND g.release_type NOT IN (` + unofficialReleaseTypesSQL + `)`)
 	}
 
 	normQuery := NormalizeTitle(rawQuery)
@@ -1489,7 +1623,7 @@ func (s *Store) SearchGamesFiltered(ctx context.Context, rawQuery string, filter
 		ORDER BY (
 			bm25(games_fts, 10.0, 5.0, 1.0) *
 			CASE
-				WHEN g.release_type IN ('rom_hack', 'homebrew', 'unlicensed', 'prototype', 'demo', 'bios') THEN 0.65
+				WHEN g.release_type IN (` + unofficialReleaseTypesSQL + `) THEN 0.65
 				WHEN g.release_type = 'official' THEN 1.15 + 0.05 * ` + richnessExpr + ` + 0.20 * ` + clampedRatingExpr + `
 				ELSE 0.70 + 0.075 * ` + richnessExpr + `
 			END`)
@@ -1498,7 +1632,7 @@ func (s *Store) SearchGamesFiltered(ctx context.Context, rawQuery string, filter
 			+ CASE WHEN g.normalized_title = ? THEN
 				CASE
 					WHEN g.release_type = 'official' THEN -15.0
-					WHEN g.release_type IN ('rom_hack', 'homebrew', 'unlicensed', 'prototype', 'demo', 'bios') THEN 0.0
+					WHEN g.release_type IN (` + unofficialReleaseTypesSQL + `) THEN 0.0
 					WHEN g.description != '' OR COALESCE(g.release_date, '') != '' OR COALESCE(g.developer, '') != '' OR COALESCE(g.publisher, '') != '' THEN -8.0
 					ELSE 0.0
 				END
@@ -1506,38 +1640,43 @@ func (s *Store) SearchGamesFiltered(ctx context.Context, rawQuery string, filter
 		args = append(args, normQuery)
 	}
 	sb.WriteString(`
-			+ CASE WHEN g.release_type IN ('rom_hack', 'homebrew', 'unlicensed', 'prototype', 'demo', 'bios')
+			+ CASE WHEN g.release_type IN (` + unofficialReleaseTypesSQL + `)
 				THEN 0.5 ELSE 0.0 END
 		) ASC, ` + clampedRatingExpr + ` DESC, g.id ASC
 		LIMIT ? OFFSET ?`)
-	args = append(args, probeLimit, offset)
+	args = append(args, limit, offset)
 
-	rows, err := s.readDB.QueryContext(ctx, sb.String(), args...)
+	rows, err := q.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	defer rows.Close()
 
-	var items []Game
+	items := make([]Game, 0)
 	for rows.Next() {
 		g, err := scanGameRows(rows)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		items = append(items, *g)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	hasMore := false
-	if len(items) > limit {
-		hasMore = true
-		items = items[:limit]
+	return items, nil
+}
+
+func clampListWindow(limit, offset int) (int, int) {
+	if limit < 1 {
+		limit = 25
 	}
-	if items == nil {
-		items = []Game{}
+	if limit > 200 {
+		limit = 200
 	}
-	return items, hasMore, nil
+	if offset < 0 {
+		offset = 0
+	}
+	return limit, offset
 }
 
 // ListGames returns a paginated alphabetical list of canonical games, optionally filtered by systemSlug.
@@ -1545,35 +1684,189 @@ func (s *Store) ListGames(ctx context.Context, systemSlug string, limit, offset 
 	return s.ListGamesFiltered(ctx, GameListFilter{SystemSlug: systemSlug}, limit, offset)
 }
 
-// ListGamesFiltered returns a paginated alphabetical list of canonical games backed by covering
-// SQLite indexes (idx_games_title_nocase, idx_games_system_title_nocase,
-// idx_games_release_type_title, idx_games_system_release_type_title).
+// ListGamesFiltered returns a paginated alphabetical list of canonical games sorted by sort_title
+// (ignoring leading "The ") backed by covering SQLite indexes (idx_games_sort_title,
+// idx_games_system_sort_title, idx_games_release_type_sort_title, idx_games_system_release_type_sort_title).
 func (s *Store) ListGamesFiltered(ctx context.Context, filter GameListFilter, limit, offset int) ([]Game, bool, error) {
-	if limit <= 0 {
-		limit = 25
+	limit, offset = clampListWindow(limit, offset)
+	items, err := queryListGames(ctx, s.readDB, normalizeGameListFilter(filter), limit+1, offset, false)
+	if err != nil {
+		return nil, false, err
 	}
-	if limit > 100 {
-		limit = 100
+	hasMore := false
+	if len(items) > limit {
+		hasMore = true
+		items = items[:limit]
+	}
+	return items, hasMore, nil
+}
+
+// CountGamesFiltered returns the total number of canonical games matching filter, using covering
+// index subtraction for hide_unofficial to avoid full-table NOT IN scans.
+func (s *Store) CountGamesFiltered(ctx context.Context, filter GameListFilter) (int64, error) {
+	return countGamesFilteredQuery(ctx, s.readDB, normalizeGameListFilter(filter))
+}
+
+// ListGamesFilteredWithTotal returns an alphabetical page of canonical games alongside an exact
+// total count inside a single read-only WAL transaction. For deep offsets (offset > total/2), it
+// executes a backwards index scan and reverses the slice in memory so end-of-catalog reads stay fast.
+func (s *Store) ListGamesFilteredWithTotal(ctx context.Context, filter GameListFilter, limit, offset int) ([]Game, int64, bool, error) {
+	limit, offset = clampListWindow(limit, offset)
+	nf := normalizeGameListFilter(filter)
+
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer tx.Rollback()
+
+	total, err := countGamesFilteredQuery(ctx, tx, nf)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if total == 0 || int64(offset) >= total {
+		return []Game{}, total, false, nil
+	}
+
+	var items []Game
+	if int64(offset) > total/2 {
+		take := int64(limit)
+		if rem := total - int64(offset); rem < take {
+			take = rem
+		}
+		revOffset := total - (int64(offset) + take)
+		items, err = queryListGames(ctx, tx, nf, int(take), int(revOffset), true)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+			items[i], items[j] = items[j], items[i]
+		}
+	} else {
+		items, err = queryListGames(ctx, tx, nf, limit, offset, false)
+		if err != nil {
+			return nil, 0, false, err
+		}
+	}
+
+	hasMore := int64(offset)+int64(len(items)) < total
+	return items, total, hasMore, nil
+}
+
+// FindLetterOffsetFiltered returns the 0-based alphabetical offset of the first canonical game
+// starting at or after letter ("#" or ASCII A-Z) under SQLite COLLATE NOCASE, together with the
+// total matching count from the same read-only WAL snapshot.
+func (s *Store) FindLetterOffsetFiltered(ctx context.Context, rawLetter string, filter GameListFilter) (int64, int64, error) {
+	letter, ok := NormalizeJumpLetter(rawLetter)
+	if !ok {
+		return 0, 0, ErrInvalidJumpLetter
+	}
+	nf := normalizeGameListFilter(filter)
+
+	tx, err := s.readDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+
+	total, err := countGamesFilteredQuery(ctx, tx, nf)
+	if err != nil {
+		return 0, 0, err
+	}
+	if letter == "#" || total == 0 {
+		return 0, total, nil
+	}
+
+	offset, err := countGamesBeforeLetterQuery(ctx, tx, letter, nf)
+	if err != nil {
+		return 0, 0, err
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	probeLimit := limit + 1
+	return offset, total, nil
+}
 
+func countGamesFilteredQuery(ctx context.Context, q sqlQueryRunner, nf normalizedGameListFilter) (int64, error) {
+	var (
+		query string
+		args  []any
+	)
+	switch {
+	case nf.hideUnofficial && nf.systemSlug == "":
+		query = `SELECT (SELECT COUNT(1) FROM games) - (SELECT COUNT(1) FROM games WHERE release_type IN (` + unofficialReleaseTypesSQL + `))`
+	case nf.hideUnofficial && nf.systemSlug != "":
+		query = `SELECT (SELECT COUNT(1) FROM games WHERE system_slug = ?) - (SELECT COUNT(1) FROM games WHERE system_slug = ? AND release_type IN (` + unofficialReleaseTypesSQL + `))`
+		args = []any{nf.systemSlug, nf.systemSlug}
+	case nf.systemSlug != "" && nf.releaseType != "":
+		query = `SELECT COUNT(1) FROM games WHERE system_slug = ? AND release_type = ?`
+		args = []any{nf.systemSlug, nf.releaseType}
+	case nf.systemSlug != "":
+		query = `SELECT COUNT(1) FROM games WHERE system_slug = ?`
+		args = []any{nf.systemSlug}
+	case nf.releaseType != "":
+		query = `SELECT COUNT(1) FROM games WHERE release_type = ?`
+		args = []any{nf.releaseType}
+	default:
+		query = `SELECT COUNT(1) FROM games`
+	}
+	var total int64
+	if err := q.QueryRowContext(ctx, query, args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	if total < 0 {
+		total = 0
+	}
+	return total, nil
+}
+
+func countGamesBeforeLetterQuery(ctx context.Context, q sqlQueryRunner, letter string, nf normalizedGameListFilter) (int64, error) {
+	var (
+		query string
+		args  []any
+	)
+	switch {
+	case nf.hideUnofficial && nf.systemSlug == "":
+		query = `SELECT (SELECT COUNT(1) FROM games WHERE sort_title COLLATE NOCASE < ?) - (SELECT COUNT(1) FROM games WHERE release_type IN (` + unofficialReleaseTypesSQL + `) AND sort_title COLLATE NOCASE < ?)`
+		args = []any{letter, letter}
+	case nf.hideUnofficial && nf.systemSlug != "":
+		query = `SELECT (SELECT COUNT(1) FROM games WHERE system_slug = ? AND sort_title COLLATE NOCASE < ?) - (SELECT COUNT(1) FROM games WHERE system_slug = ? AND release_type IN (` + unofficialReleaseTypesSQL + `) AND sort_title COLLATE NOCASE < ?)`
+		args = []any{nf.systemSlug, letter, nf.systemSlug, letter}
+	case nf.systemSlug != "" && nf.releaseType != "":
+		query = `SELECT COUNT(1) FROM games WHERE system_slug = ? AND release_type = ? AND sort_title COLLATE NOCASE < ?`
+		args = []any{nf.systemSlug, nf.releaseType, letter}
+	case nf.systemSlug != "":
+		query = `SELECT COUNT(1) FROM games WHERE system_slug = ? AND sort_title COLLATE NOCASE < ?`
+		args = []any{nf.systemSlug, letter}
+	case nf.releaseType != "":
+		query = `SELECT COUNT(1) FROM games WHERE release_type = ? AND sort_title COLLATE NOCASE < ?`
+		args = []any{nf.releaseType, letter}
+	default:
+		query = `SELECT COUNT(1) FROM games WHERE sort_title COLLATE NOCASE < ?`
+		args = []any{letter}
+	}
+	var offset int64
+	if err := q.QueryRowContext(ctx, query, args...).Scan(&offset); err != nil {
+		return 0, err
+	}
+	return offset, nil
+}
+
+func queryListGames(ctx context.Context, q sqlQueryRunner, nf normalizedGameListFilter, limit, offset int, reverse bool) ([]Game, error) {
 	var (
 		sb    strings.Builder
 		where []string
 		args  []any
 	)
-	if sys := strings.ToLower(strings.TrimSpace(filter.SystemSlug)); sys != "" {
+	if nf.systemSlug != "" {
 		where = append(where, `system_slug = ?`)
-		args = append(args, sys)
+		args = append(args, nf.systemSlug)
 	}
-	if rt, ok := NormalizeReleaseType(filter.ReleaseType); ok && rt != "" {
+	if nf.releaseType != "" {
 		where = append(where, `release_type = ?`)
-		args = append(args, rt)
-	} else if filter.HideUnofficial {
-		where = append(where, `release_type NOT IN ('rom_hack', 'homebrew', 'unlicensed', 'prototype', 'demo', 'bios')`)
+		args = append(args, nf.releaseType)
+	} else if nf.hideUnofficial {
+		where = append(where, `release_type NOT IN (`+unofficialReleaseTypesSQL+`)`)
 	}
 
 	sb.WriteString(`SELECT`)
@@ -1583,35 +1876,31 @@ func (s *Store) ListGamesFiltered(ctx context.Context, filter GameListFilter, li
 		sb.WriteString(` WHERE `)
 		sb.WriteString(strings.Join(where, ` AND `))
 	}
-	sb.WriteString(` ORDER BY canonical_title COLLATE NOCASE ASC, id ASC LIMIT ? OFFSET ?`)
-	args = append(args, probeLimit, offset)
+	if reverse {
+		sb.WriteString(` ORDER BY sort_title COLLATE NOCASE DESC, id DESC LIMIT ? OFFSET ?`)
+	} else {
+		sb.WriteString(` ORDER BY sort_title COLLATE NOCASE ASC, id ASC LIMIT ? OFFSET ?`)
+	}
+	args = append(args, limit, offset)
 
-	rows, err := s.readDB.QueryContext(ctx, sb.String(), args...)
+	rows, err := q.QueryContext(ctx, sb.String(), args...)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	defer rows.Close()
 
-	var items []Game
+	items := make([]Game, 0)
 	for rows.Next() {
 		g, err := scanGameRows(rows)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		items = append(items, *g)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	hasMore := false
-	if len(items) > limit {
-		hasMore = true
-		items = items[:limit]
-	}
-	if items == nil {
-		items = []Game{}
-	}
-	return items, hasMore, nil
+	return items, nil
 }
 
 // ListSystems returns all known systems alongside cached canonical game counts.
@@ -1689,15 +1978,41 @@ func (s *Store) SaveProviderState(ctx context.Context, st ProviderState) error {
 	return err
 }
 
-// GetStorageStats returns aggregate counts and media disk usage grouped by category.
+// GetStorageStats returns aggregate counts, per-source catalog breakdowns, and media disk usage grouped by category.
 func (s *Store) GetStorageStats(ctx context.Context) (*StorageStats, error) {
 	stats := &StorageStats{
 		MediaBytesByCategory: map[string]int64{},
+		GamesBySource:        map[string]int64{},
+		RomHashesBySource:    map[string]int64{},
+		MediaAssetsBySource:  map[string]int64{},
 	}
-	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM games`).Scan(&stats.GamesCount)
-	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM rom_hashes`).Scan(&stats.RomHashesCount)
-	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(1), COALESCE(SUM(hit_count), 0) FROM provider_responses`).Scan(&stats.RawResponsesCount, &stats.RawResponseHitsTotal)
-	_ = s.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_blobs`).Scan(&stats.MediaBlobsCount)
+
+	gamesBySource, gamesTotal, err := scanCountByKey(ctx, s.readDB, `SELECT source_priority, COUNT(1) FROM games GROUP BY source_priority`)
+	if err != nil {
+		return nil, err
+	}
+	stats.GamesBySource = gamesBySource
+	stats.GamesCount = gamesTotal
+
+	hashesBySource, hashesTotal, err := scanCountByKey(ctx, s.readDB, `SELECT source, COUNT(1) FROM rom_hashes GROUP BY source`)
+	if err != nil {
+		return nil, err
+	}
+	stats.RomHashesBySource = hashesBySource
+	stats.RomHashesCount = hashesTotal
+
+	mediaBySource, _, err := scanCountByKey(ctx, s.readDB, `SELECT provider, COUNT(1) FROM media_assets WHERE status_code = 200 AND blob_sha256 IS NOT NULL GROUP BY provider`)
+	if err != nil {
+		return nil, err
+	}
+	stats.MediaAssetsBySource = mediaBySource
+
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(1), COALESCE(SUM(hit_count), 0) FROM provider_responses`).Scan(&stats.RawResponsesCount, &stats.RawResponseHitsTotal); err != nil {
+		return nil, err
+	}
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_blobs`).Scan(&stats.MediaBlobsCount); err != nil {
+		return nil, err
+	}
 
 	rows, err := s.readDB.QueryContext(ctx, `SELECT media_category, COALESCE(SUM(size_bytes), 0) FROM media_blobs GROUP BY media_category`)
 	if err != nil {
@@ -1713,6 +2028,34 @@ func (s *Store) GetStorageStats(ctx context.Context) (*StorageStats, error) {
 		stats.MediaBytesByCategory[cat] = sz
 	}
 	return stats, rows.Err()
+}
+
+func scanCountByKey(ctx context.Context, db *sql.DB, query string) (map[string]int64, int64, error) {
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	out := map[string]int64{}
+	var total int64
+	for rows.Next() {
+		var rawKey string
+		var cnt int64
+		if err := rows.Scan(&rawKey, &cnt); err != nil {
+			return nil, 0, err
+		}
+		k := strings.ToLower(strings.TrimSpace(rawKey))
+		if k == "" {
+			k = "unknown"
+		}
+		out[k] += cnt
+		total += cnt
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
 }
 
 func getGameWhereTx(ctx context.Context, tx *sql.Tx, whereClause string, args ...any) (*Game, error) {

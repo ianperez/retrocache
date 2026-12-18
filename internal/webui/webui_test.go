@@ -112,4 +112,35 @@ func TestEmbeddedAssetsZeroExternalURLsAndZeroInnerHTML(t *testing.T) {
 			}
 		}
 	}
+	indexHTML := string(indexEntry.data)
+	for _, id := range []string{
+		"health-pill",
+		"catalog-sources-list",
+		"catalog-sources-badge",
+		"catalog-system-input",
+		"catalog-system-listbox",
+		"catalog-system-clear",
+		"catalog-alpha-bar",
+		"catalog-table",
+		"catalog-header-wrap",
+		"catalog-viewport",
+		"catalog-canvas",
+		"catalog-window",
+		"catalog-empty",
+		"catalog-summary",
+		"catalog-top-btn",
+		"catalog-table-wrap",
+	} {
+		if !strings.Contains(indexHTML, `id="`+id+`"`) {
+			t.Errorf("index.html missing expected element id %q", id)
+		}
+	}
+	for _, removed := range []string{"catalog-prev", "catalog-next", "catalog-page", `id="catalog-system"`} {
+		if strings.Contains(indexHTML, removed) {
+			t.Errorf("index.html still contains removed legacy marker %q", removed)
+		}
+	}
+	if strings.Contains(strings.ToLower(indexHTML), "style=") {
+		t.Errorf("index.html contains inline style= attribute prohibited by strict CSP")
+	}
 }

@@ -9,6 +9,7 @@ RetroCache exposes three HTTP surfaces on `server.listen_addr` (default `:8080`)
 - [Unified REST API (`/v1/*`)](#unified-rest-api-v1)
   - [Health, Stats, Systems & CA](#health-stats-systems--ca)
   - [Browse Catalog (`GET /v1/games`)](#browse-catalog-get-v1games)
+  - [Letter Scroll-Jump (`GET /v1/games/jump`)](#letter-scroll-jump-get-v1gamesjump)
   - [Game Lookup (`GET /v1/games/lookup`)](#game-lookup-get-v1gameslookup)
   - [Batch Lookup (`POST /v1/games/lookup/batch`)](#batch-lookup-post-v1gameslookupbatch)
   - [Full-Text Search (`GET /v1/games/search`)](#full-text-search-get-v1gamessearch)
@@ -55,7 +56,7 @@ JSON API errors use a consistent envelope:
 - **`/v1/systems`, `/v1/games/lookup`, `/v1/games/{id}`**: Emit a strong 128-bit SHA-256 `ETag` and `Cache-Control: public, max-age=60, must-revalidate`, honoring `If-None-Match` (including weak `W/"..."`, comma-separated lists, and `*`) with `304 Not Modified`.
 - **`/v1/games/{id}/media/{type}`**: Emits the full blob SHA-256 `ETag: "<sha256>"`, `Cache-Control: public, max-age=3600`, `If-None-Match` (`304`), and full HTTP `Range` (`206 Partial Content`) support.
 - **`/v1/ca.crt`**: Emits `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-- **`/v1/health`, `/v1/stats`, `/v1/games`, `/v1/games/search`**: Do not emit `ETag` caching headers.
+- **`/v1/health`, `/v1/stats`, `/v1/games`, `/v1/games/jump`, `/v1/games/search`**: Do not emit `ETag` caching headers.
 
 ### CORS & Admin Authentication
 
@@ -71,23 +72,45 @@ JSON API errors use a consistent envelope:
 ### Health, Stats, Systems & CA
 
 - **`GET /v1/health`** — Probes SQLite (`200 OK` with `{"status":"ok","database":"ok","timestamp":...}`, or `503 Service Unavailable` when degraded).
-- **`GET /v1/stats`** — Returns running `version`, storage counts/sizes (`games_count`, `rom_hashes_count`, `media_blobs_count`, per-category bytes), ScreenScraper `quota` snapshot, per-provider `providers` status, active `prewarm` job status, and non-sensitive `mitm` status (never leaks filesystem paths or `upstream_dns`).
+- **`GET /v1/stats`** — Returns running `version`, storage counts/sizes (`games_count`, `rom_hashes_count`, `media_blobs_count`, per-category bytes, and per-source breakdowns `games_by_source`, `rom_hashes_by_source`, `media_assets_by_source`), ScreenScraper `quota` snapshot, per-provider `providers` status, active `prewarm` job status, and non-sensitive `mitm` status (never leaks filesystem paths or `upstream_dns`).
 - **`GET /v1/systems`** — Returns all registered canonical systems (81 built-in systems with ScreenScraper IDs, IGDB platform IDs, LaunchBox names, and Libretro aliases). Supports `ETag` / `304`.
 - **`GET /v1/ca.crt`** — Downloads the public MITM Root CA PEM (`application/x-pem-file`) when `mitm.enabled: true`. Returns **`404 Not Found`** when MITM is disabled.
 
 ### Browse Catalog (`GET /v1/games`)
 
-Returns a paginated alphabetical (`canonical_title COLLATE NOCASE ASC, id ASC`) list of cached canonical games backed by covering SQLite indexes (`idx_games_title_nocase`, `idx_games_system_title_nocase`, `idx_games_release_type_title`, and `idx_games_system_release_type_title`).
+Returns a paginated alphabetical (`sort_title COLLATE NOCASE ASC, id ASC`, ignoring a leading English `"The "` while preserving full `canonical_title` for display) list of cached canonical games backed by covering SQLite indexes (`idx_games_sort_title`, `idx_games_system_sort_title`, `idx_games_release_type_sort_title`, and `idx_games_system_release_type_sort_title`).
 
 | Parameter | Default | Constraints |
 |---|---|---|
 | `system` | `""` | Optional system slug/alias filter. |
 | `release_type` | `""` | Optional exact canonical release type filter: `official`, `rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, `bios`. Invalid values return `400 Bad Request` (`invalid_release_type`). Takes precedence over `hide_unofficial`. |
 | `hide_unofficial` | `false` | Set `true` to hide unofficial classifications (`rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, `bios`), keeping `official` and unclassified (`""`) games. *(Enabled by default in the Web Dashboard.)* |
-| `limit` | `25` | Clamped to `1..100`. |
+| `limit` | `25` | Clamped to `1..200`. |
 | `offset` | `0` | Non-negative pagination offset. |
 
-Returns `{"items": [...], "limit": 25, "offset": 0, "has_more": true}` (`"items": []` when empty). Each item includes `"release_type"` when classified (omitted when unknown).
+Returns `{"items": [...], "limit": 25, "offset": 0, "total": 213705, "has_more": true}` (`"items": []` and `"total": 0` when empty). `total` is the full matching count independent of `limit` and `offset`, computed inside the same read-only WAL snapshot as `items`. Each item includes `"release_type"` when classified (omitted when unknown).
+
+### Letter Scroll-Jump (`GET /v1/games/jump`)
+
+Returns the 0-based alphabetical `offset` of the first canonical game whose `sort_title` (ignoring a leading `"The "`) starts at or after `letter` under SQLite `COLLATE NOCASE`, together with the `total` matching count from the same read-only WAL snapshot (used by the Web Dashboard's `# A–Z` virtual scroll jump bar).
+
+| Parameter | Default | Constraints |
+|---|---|---|
+| `letter` *(required)* | — | `#` (URL-encoded as `%23`, returning `offset: 0`) or a single ASCII letter `A`–`Z` (case-insensitive). Invalid or missing values return `400 Bad Request` (`invalid_letter`). |
+| `system` | `""` | Optional system slug/alias filter. |
+| `release_type` | `""` | Optional exact canonical release type filter. Takes precedence over `hide_unofficial`. |
+| `hide_unofficial` | `false` | Set `true` to exclude unofficial classifications. |
+
+> [!NOTE]
+> When jumping to `#`, always percent-encode `#` as `%23` in the query string (`?letter=%23`) so browsers and HTTP clients do not interpret `#` as a URL fragment.
+
+```bash
+curl -s "http://localhost:8080/v1/games/jump?letter=B&hide_unofficial=true"
+# {"letter":"B","offset":12456,"total":213705}
+
+curl -s "http://localhost:8080/v1/games/jump?letter=%23&hide_unofficial=true"
+# {"letter":"#","offset":0,"total":213705}
+```
 
 ### Game Lookup (`GET /v1/games/lookup`)
 
@@ -183,10 +206,10 @@ Searches `canonical_title`, `alt_titles`, and `description` via SQLite FTS5 (`ga
 | `system` | `""` | Optional system slug/alias filter. |
 | `release_type` | `""` | Optional exact canonical release type filter (`official`, `rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, `bios`). Invalid values return `400 Bad Request` (`invalid_release_type`). Takes precedence over `hide_unofficial`. |
 | `hide_unofficial` | `false` | Set `true` to exclude unofficial classifications (`rom_hack`, `homebrew`, `unlicensed`, `prototype`, `demo`, `bios`). |
-| `limit` | `25` | Clamped to `1..100`. |
+| `limit` | `25` | Clamped to `1..200`. |
 | `offset` | `0` | Non-negative pagination offset. |
 
-Returns `{"items": [...], "limit": 25, "offset": 0, "has_more": true}`.
+Returns `{"items": [...], "limit": 25, "offset": 0, "total": 127, "has_more": true}` (`total` is the full matching FTS5 count independent of `limit` and `offset`).
 
 ### Game Detail & Media Streaming
 

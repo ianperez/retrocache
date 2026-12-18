@@ -406,16 +406,16 @@ func TestWeightedFTS5RankingAndBrowseIndexes(t *testing.T) {
 		wantIndex string
 	}{
 		{
-			query:     "EXPLAIN QUERY PLAN SELECT id FROM games WHERE release_type NOT IN ('rom_hack','homebrew','unlicensed','prototype','demo','bios') ORDER BY canonical_title COLLATE NOCASE ASC, id ASC LIMIT 26",
-			wantIndex: "idx_games_title_nocase",
+			query:     "EXPLAIN QUERY PLAN SELECT id FROM games WHERE release_type NOT IN ('rom_hack','homebrew','unlicensed','prototype','demo','bios') ORDER BY sort_title COLLATE NOCASE ASC, id ASC LIMIT 26",
+			wantIndex: "idx_games_sort_title",
 		},
 		{
-			query:     "EXPLAIN QUERY PLAN SELECT id FROM games WHERE release_type = 'rom_hack' ORDER BY canonical_title COLLATE NOCASE ASC, id ASC LIMIT 26",
-			wantIndex: "idx_games_release_type_title",
+			query:     "EXPLAIN QUERY PLAN SELECT id FROM games WHERE release_type = 'rom_hack' ORDER BY sort_title COLLATE NOCASE ASC, id ASC LIMIT 26",
+			wantIndex: "idx_games_release_type_sort_title",
 		},
 		{
-			query:     "EXPLAIN QUERY PLAN SELECT id FROM games WHERE system_slug = 'snes' AND release_type = 'rom_hack' ORDER BY canonical_title COLLATE NOCASE ASC, id ASC LIMIT 26",
-			wantIndex: "idx_games_system_release_type_title",
+			query:     "EXPLAIN QUERY PLAN SELECT id FROM games WHERE system_slug = 'snes' AND release_type = 'rom_hack' ORDER BY sort_title COLLATE NOCASE ASC, id ASC LIMIT 26",
+			wantIndex: "idx_games_system_release_type_sort_title",
 		},
 	}
 	for _, pc := range planChecks {

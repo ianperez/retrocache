@@ -66,7 +66,7 @@ func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 	srv.SetVersion("0.2.0-test")
 	h := srv.Handler()
 
-	// 1. Empty catalog returns "items": [] (not null).
+	// 1. Empty catalog returns "items": [] (not null), and empty /v1/stats maps serialize as {} (not null).
 	recEmpty := httptest.NewRecorder()
 	h.ServeHTTP(recEmpty, httptest.NewRequest(http.MethodGet, "/v1/games", nil))
 	if recEmpty.Code != http.StatusOK {
@@ -74,6 +74,16 @@ func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 	}
 	if strings.Contains(recEmpty.Body.String(), `"items":null`) {
 		t.Fatalf("expected empty array, got: %s", recEmpty.Body.String())
+	}
+	recEmptyStats := httptest.NewRecorder()
+	h.ServeHTTP(recEmptyStats, httptest.NewRequest(http.MethodGet, "/v1/stats", nil))
+	if recEmptyStats.Code != http.StatusOK {
+		t.Fatalf("GET /v1/stats empty status = %d, want 200", recEmptyStats.Code)
+	}
+	for _, must := range []string{`"games_by_source":{}`, `"rom_hashes_by_source":{}`, `"media_assets_by_source":{}`} {
+		if !strings.Contains(recEmptyStats.Body.String(), must) {
+			t.Fatalf("empty /v1/stats missing %s: %s", must, recEmptyStats.Body.String())
+		}
 	}
 
 	// 2. Seed 4 games across snes & nes and verify case-insensitive alphabetical pagination + filtering.
@@ -141,12 +151,12 @@ func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 		wantIndex string
 	}{
 		{
-			query:     "EXPLAIN QUERY PLAN SELECT id FROM games ORDER BY canonical_title COLLATE NOCASE ASC, id ASC LIMIT 25 OFFSET 0",
-			wantIndex: "idx_games_title_nocase",
+			query:     "EXPLAIN QUERY PLAN SELECT id FROM games ORDER BY sort_title COLLATE NOCASE ASC, id ASC LIMIT 25 OFFSET 0",
+			wantIndex: "idx_games_sort_title",
 		},
 		{
-			query:     "EXPLAIN QUERY PLAN SELECT id FROM games WHERE system_slug = 'snes' ORDER BY canonical_title COLLATE NOCASE ASC, id ASC LIMIT 25 OFFSET 0",
-			wantIndex: "idx_games_system_title_nocase",
+			query:     "EXPLAIN QUERY PLAN SELECT id FROM games WHERE system_slug = 'snes' ORDER BY sort_title COLLATE NOCASE ASC, id ASC LIMIT 25 OFFSET 0",
+			wantIndex: "idx_games_system_sort_title",
 		},
 	} {
 		rows, err := rawDB.Query(tc.query)
@@ -246,6 +256,405 @@ func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 		srvNoUI.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("ui_enabled=false GET %s status = %d, want 404", p, rec.Code)
+		}
+	}
+}
+
+func TestStatsPerSourceBreakdownsAndIndexes(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	systems, err := config.LoadEmbeddedSystems()
+	if err != nil {
+		t.Fatalf("LoadEmbeddedSystems: %v", err)
+	}
+	cfg := config.Default()
+	cfg.Storage.DBPath = filepath.Join(tmp, "retrocache.db")
+	cfg.Storage.MediaDir = filepath.Join(tmp, "media")
+
+	ctx := context.Background()
+	store, err := storage.Open(ctx, cfg.Storage.DBPath, systems)
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	defer store.Close()
+
+	cas, err := storage.NewMediaCAS(store, cfg.Storage.MediaDir, logger)
+	if err != nil {
+		t.Fatalf("NewMediaCAS: %v", err)
+	}
+
+	// Seed mixed-case "LaunchBox" + lowercase "launchbox" + "libretro" games and multi-source hashes.
+	g1, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "Super Mario World",
+		Source:         "launchbox",
+		RomHashes: []storage.RomHash{
+			{CRC32: "11111111", Source: "libretro"},
+			{CRC32: "22222222", Source: "esde"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertGame g1: %v", err)
+	}
+	if _, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "snes",
+		CanonicalTitle: "Chrono Trigger",
+		Source:         "LaunchBox", // mixed case must accumulate under "launchbox"
+	}); err != nil {
+		t.Fatalf("UpsertGame g2: %v", err)
+	}
+	if _, err := store.UpsertGame(ctx, storage.UpsertGameInput{
+		SystemSlug:     "nes",
+		CanonicalTitle: "Unmerged DAT Title (Japan)",
+		Source:         "libretro",
+		RomHashes:      []storage.RomHash{{CRC32: "33333333", Source: "Libretro"}},
+	}); err != nil {
+		t.Fatalf("UpsertGame g3: %v", err)
+	}
+
+	// Valid media asset (status 200, non-null blob) -> counted under "esde".
+	if _, err := cas.CommitMediaFromReader(ctx, strings.NewReader("fake-png-bytes"), "image/png", 1<<20, "image", storage.MetaCommitInfo{
+		CacheKey:  "esde-cover-1",
+		GameID:    &g1,
+		Provider:  "esde",
+		Endpoint:  "esde_import",
+		MediaType: "box-2D",
+	}); err != nil {
+		t.Fatalf("CommitMediaFromReader: %v", err)
+	}
+	// Negative 404 media asset (blob_sha256 IS NULL) -> MUST be excluded from media_assets_by_source.
+	if err := cas.PutNegativeMediaAsset(ctx, storage.MediaAsset{
+		CacheKey:  "ss-miss-1",
+		GameID:    &g1,
+		Provider:  "screenscraper",
+		Endpoint:  "mediaJeu",
+		MediaType: "video",
+	}); err != nil {
+		t.Fatalf("PutNegativeMediaAsset: %v", err)
+	}
+
+	st, err := store.GetStorageStats(ctx)
+	if err != nil {
+		t.Fatalf("GetStorageStats: %v", err)
+	}
+	if st.GamesCount != 3 || st.GamesBySource["launchbox"] != 2 || st.GamesBySource["libretro"] != 1 {
+		t.Fatalf("unexpected GamesBySource: total=%d map=%+v", st.GamesCount, st.GamesBySource)
+	}
+	if st.RomHashesCount != 3 || st.RomHashesBySource["libretro"] != 2 || st.RomHashesBySource["esde"] != 1 {
+		t.Fatalf("unexpected RomHashesBySource: total=%d map=%+v", st.RomHashesCount, st.RomHashesBySource)
+	}
+	if st.MediaAssetsBySource["esde"] != 1 || st.MediaAssetsBySource["screenscraper"] != 0 {
+		t.Fatalf("unexpected MediaAssetsBySource (negative 404 should be excluded): %+v", st.MediaAssetsBySource)
+	}
+
+	// Verify EXPLAIN QUERY PLAN uses all three 007_source_stats_indexes without TEMP B-TREE.
+	rawDB, err := sql.Open("sqlite", cfg.Storage.DBPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer rawDB.Close()
+	for _, tc := range []struct {
+		query     string
+		wantIndex string
+	}{
+		{
+			query:     "EXPLAIN QUERY PLAN SELECT source_priority, COUNT(1) FROM games GROUP BY source_priority",
+			wantIndex: "idx_games_source_priority",
+		},
+		{
+			query:     "EXPLAIN QUERY PLAN SELECT source, COUNT(1) FROM rom_hashes GROUP BY source",
+			wantIndex: "idx_rom_hashes_source",
+		},
+		{
+			query:     "EXPLAIN QUERY PLAN SELECT provider, COUNT(1) FROM media_assets WHERE status_code = 200 AND blob_sha256 IS NOT NULL GROUP BY provider",
+			wantIndex: "idx_media_assets_provider_valid",
+		},
+	} {
+		rows, err := rawDB.Query(tc.query)
+		if err != nil {
+			t.Fatalf("explain failed: %v", err)
+		}
+		var plan strings.Builder
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err == nil {
+				plan.WriteString(detail + "\n")
+			}
+		}
+		_ = rows.Close()
+		out := plan.String()
+		if !strings.Contains(out, tc.wantIndex) || strings.Contains(out, "TEMP B-TREE") {
+			t.Fatalf("bad query plan for %q:\n%s", tc.query, out)
+		}
+	}
+}
+
+func TestCatalogTotalDeepOffsetAndLetterJump(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	systems, err := config.LoadEmbeddedSystems()
+	if err != nil {
+		t.Fatalf("LoadEmbeddedSystems: %v", err)
+	}
+	cfg := config.Default()
+	cfg.Storage.DBPath = filepath.Join(tmp, "retrocache.db")
+	cfg.Storage.MediaDir = filepath.Join(tmp, "media")
+	cfg.Server.UIEnabled = false
+
+	ctx, cancelRoot := context.WithCancel(context.Background())
+	store, err := storage.Open(ctx, cfg.Storage.DBPath, systems)
+	if err != nil {
+		cancelRoot()
+		t.Fatalf("storage.Open: %v", err)
+	}
+	cas, err := storage.NewMediaCAS(store, cfg.Storage.MediaDir, logger)
+	if err != nil {
+		_ = store.Close()
+		cancelRoot()
+		t.Fatalf("NewMediaCAS: %v", err)
+	}
+	flusher := storage.NewHitFlusher(store, logger)
+	quota := upstream.NewQuotaGuard(ctx, "screenscraper", store, 2, 20, nil, logger)
+	sched := upstream.NewScheduler(ctx, 2, 600, quota, logger)
+	ssClient := screenscraper.NewClient(cfg, upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true}), sched, quota, logger)
+	ssSvc := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, sched, quota, logger)
+	defer func() {
+		cancelRoot()
+		sched.Wait()
+		_ = store.Close()
+	}()
+	srv := api.NewServer(cfg, store, cas, flusher, systems, ssSvc, quota, logger)
+	h := srv.Handler()
+
+	// 1. Empty DB must serialize "total":0 explicitly (never omitted) on browse and punctuation-only search.
+	for _, p := range []string{"/v1/games", "/v1/games/search?q=!!!"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", p, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), `"total":0`) {
+			t.Fatalf("GET %s missing explicit \"total\":0 in body: %s", p, rec.Body.String())
+		}
+	}
+
+	// 2. Seed diverse games across systems, release types, digits/symbols, leading "The ", A-Z, and non-ASCII post-Z.
+	seed := []storage.UpsertGameInput{
+		{SystemSlug: "nes", CanonicalTitle: "1942", ReleaseType: "official", Source: "launchbox"},
+		{SystemSlug: "snes", CanonicalTitle: "[BIOS] Satellaview", ReleaseType: "bios", Source: "libretro"},
+		{SystemSlug: "snes", CanonicalTitle: "The $1,000,000 Pyramid", ReleaseType: "official", Source: "launchbox"},
+		{SystemSlug: "snes", CanonicalTitle: "Axelay", ReleaseType: "official", Source: "launchbox"},
+		{SystemSlug: "snes", CanonicalTitle: "Bomberman", ReleaseType: "official", Source: "launchbox"},
+		{SystemSlug: "nes", CanonicalTitle: "Castlevania", ReleaseType: "official", Source: "launchbox"},
+		{SystemSlug: "snes", CanonicalTitle: "Donkey Kong Country", ReleaseType: "official", Source: "launchbox"},
+		{SystemSlug: "snes", CanonicalTitle: "The Legend of Zelda: A Link to the Past", ReleaseType: "official", Source: "launchbox"},
+		{SystemSlug: "snes", CanonicalTitle: "Mario Kaizo (Hack)", ReleaseType: "rom_hack", Source: "launchbox"},
+		{SystemSlug: "snes", CanonicalTitle: "Super Mario World", ReleaseType: "official", Source: "launchbox"},
+		{SystemSlug: "nes", CanonicalTitle: "Zelda II", ReleaseType: "official", Source: "launchbox"},
+		{SystemSlug: "snes", CanonicalTitle: "Zelda Parallel Worlds", ReleaseType: "rom_hack", Source: "launchbox"},
+		{SystemSlug: "snes", CanonicalTitle: "ドラゴンクエスト", ReleaseType: "official", Source: "launchbox"},
+	}
+	for _, in := range seed {
+		if _, err := store.UpsertGame(ctx, in); err != nil {
+			t.Fatalf("UpsertGame %q: %v", in.CanonicalTitle, err)
+		}
+	}
+
+	// Verify ComputeSortTitle edge cases directly.
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"The Legend of Zelda", "Legend of Zelda"},
+		{"the  witcher", "witcher"},
+		{"The $1,000,000 Pyramid", "$1,000,000 Pyramid"},
+		{"The", "The"},
+		{"The   ", "The   "},
+		{"A Boy and His Blob", "A Boy and His Blob"},
+	} {
+		if got := storage.ComputeSortTitle(tc.in); got != tc.want {
+			t.Fatalf("ComputeSortTitle(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	type pageResp struct {
+		Items   []storage.Game `json:"items"`
+		Limit   int            `json:"limit"`
+		Offset  int            `json:"offset"`
+		Total   int64          `json:"total"`
+		HasMore bool           `json:"has_more"`
+	}
+	getPage := func(path string) pageResp {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", path, rec.Code, rec.Body.String())
+		}
+		var out pageResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return out
+	}
+
+	// 3. Verify total accuracy across filters, limit=200 support, & release_type precedence over hide_unofficial.
+	all := getPage("/v1/games?limit=200")
+	if all.Total != 13 || len(all.Items) != 13 || all.Limit != 200 || all.HasMore {
+		t.Fatalf("unfiltered browse: total=%d len=%d limit=%d hasMore=%v", all.Total, len(all.Items), all.Limit, all.HasMore)
+	}
+	offOnly := getPage("/v1/games?hide_unofficial=true&limit=50")
+	if offOnly.Total != 10 || len(offOnly.Items) != 10 || offOnly.HasMore {
+		t.Fatalf("hide_unofficial browse: total=%d len=%d hasMore=%v", offOnly.Total, len(offOnly.Items), offOnly.HasMore)
+	}
+	snesOff := getPage("/v1/games?system=snes&hide_unofficial=true&limit=50")
+	if snesOff.Total != 7 || len(snesOff.Items) != 7 {
+		t.Fatalf("snes+hide_unofficial: total=%d len=%d", snesOff.Total, len(snesOff.Items))
+	}
+	// Explicit release_type takes precedence over hide_unofficial=true (including display alias "ROM Hack").
+	hacks := getPage("/v1/games?release_type=ROM+Hack&hide_unofficial=true&limit=50")
+	if hacks.Total != 2 || len(hacks.Items) != 2 {
+		t.Fatalf("release_type=ROM Hack precedence: total=%d len=%d", hacks.Total, len(hacks.Items))
+	}
+	// Filtered FTS5 search total.
+	marioAll := getPage("/v1/games/search?q=mario&limit=1")
+	if marioAll.Total != 2 || len(marioAll.Items) != 1 || !marioAll.HasMore {
+		t.Fatalf("search mario: total=%d len=%d hasMore=%v", marioAll.Total, len(marioAll.Items), marioAll.HasMore)
+	}
+	marioOff := getPage("/v1/games/search?q=mario&hide_unofficial=true&limit=10")
+	if marioOff.Total != 1 || len(marioOff.Items) != 1 || marioOff.HasMore {
+		t.Fatalf("search mario hide_unofficial: total=%d len=%d hasMore=%v", marioOff.Total, len(marioOff.Items), marioOff.HasMore)
+	}
+
+	// 4. Out-of-range offset returns empty items, has_more=false, exact total.
+	pastEnd := getPage("/v1/games?hide_unofficial=true&limit=5&offset=100")
+	if pastEnd.Total != 10 || len(pastEnd.Items) != 0 || pastEnd.HasMore {
+		t.Fatalf("offset >= total: total=%d len=%d hasMore=%v", pastEnd.Total, len(pastEnd.Items), pastEnd.HasMore)
+	}
+
+	// 5. Reverse-scan deep-offset parity (offset > total/2) must match exact ASC order of full list.
+	for _, off := range []int{6, 7, 8, 9} {
+		page := getPage("/v1/games?hide_unofficial=true&limit=2&offset=" + strconv.Itoa(off))
+		wantEnd := min(off+2, len(offOnly.Items))
+		wantSlice := offOnly.Items[off:wantEnd]
+		if page.Total != 10 || len(page.Items) != len(wantSlice) || page.HasMore != (wantEnd < len(offOnly.Items)) {
+			t.Fatalf("deep offset=%d mismatch: got len=%d total=%d hasMore=%v", off, len(page.Items), page.Total, page.HasMore)
+		}
+		for i := range wantSlice {
+			if page.Items[i].ID != wantSlice[i].ID {
+				t.Fatalf("deep offset=%d item[%d]: got %q (id=%d), want %q (id=%d)",
+					off, i, page.Items[i].CanonicalTitle, page.Items[i].ID, wantSlice[i].CanonicalTitle, wantSlice[i].ID)
+			}
+		}
+	}
+
+	// 6. GET /v1/games/jump validation & exact sort_title offsets (ignoring leading "The ").
+	type jumpResp struct {
+		Letter string `json:"letter"`
+		Offset int64  `json:"offset"`
+		Total  int64  `json:"total"`
+	}
+	getJump := func(path string) jumpResp {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", path, rec.Code, rec.Body.String())
+		}
+		var out jumpResp
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return out
+	}
+
+	// Official sort_title order:
+	// [0] The $1,000,000 Pyramid ("$1,000,000 Pyramid"), [1] 1942, [2] Axelay, [3] Bomberman,
+	// [4] Castlevania, [5] Donkey Kong Country, [6] The Legend of Zelda: A Link to the Past ("Legend of Zelda..."),
+	// [7] Super Mario World, [8] Zelda II, [9] ドラゴンクエスト
+	jHash := getJump("/v1/games/jump?letter=%23&hide_unofficial=true")
+	if jHash.Letter != "#" || jHash.Offset != 0 || jHash.Total != 10 {
+		t.Fatalf("jump %%23: %+v", jHash)
+	}
+	if offOnly.Items[0].CanonicalTitle != "The $1,000,000 Pyramid" {
+		t.Fatalf("expected leading-The symbol title at offset 0, got %q", offOnly.Items[0].CanonicalTitle)
+	}
+	jB := getJump("/v1/games/jump?letter=b&hide_unofficial=true")
+	if jB.Letter != "B" || jB.Offset != 3 || jB.Total != 10 {
+		t.Fatalf("jump b (want Bomberman at offset 3, right after Axelay): %+v", jB)
+	}
+	if offOnly.Items[jB.Offset].CanonicalTitle != "Bomberman" || offOnly.Items[jB.Offset-1].CanonicalTitle != "Axelay" {
+		t.Fatalf("unexpected neighbors around B jump: prev=%q cur=%q",
+			offOnly.Items[jB.Offset-1].CanonicalTitle, offOnly.Items[jB.Offset].CanonicalTitle)
+	}
+	// Leading "The " must sort under 'L' ("The Legend of Zelda: A Link to the Past") and NOT under 'T'.
+	jL := getJump("/v1/games/jump?letter=L&hide_unofficial=true")
+	if jL.Offset != 6 || offOnly.Items[jL.Offset].CanonicalTitle != "The Legend of Zelda: A Link to the Past" {
+		t.Fatalf("jump L expected The Legend of Zelda at offset 6, got %+v (%q)", jL, offOnly.Items[jL.Offset].CanonicalTitle)
+	}
+	// System + letter past last ASCII letter in NES ([0] 1942, [1] Castlevania, [2] Zelda II).
+	jNesZ := getJump("/v1/games/jump?letter=Z&system=nes&hide_unofficial=true")
+	if jNesZ.Offset != 2 || jNesZ.Total != 3 {
+		t.Fatalf("jump nes Z: %+v", jNesZ)
+	}
+	// release_type=bios -> 'A' is offset 1 == total.
+	jBiosA := getJump("/v1/games/jump?letter=A&release_type=bios")
+	if jBiosA.Offset != 1 || jBiosA.Total != 1 {
+		t.Fatalf("jump bios A (past last title): %+v", jBiosA)
+	}
+
+	// Invalid letter values (missing, multi-char, digit, Unicode long-s U+017F %C5%BF) -> 400 invalid_letter.
+	for _, bad := range []string{
+		"/v1/games/jump",
+		"/v1/games/jump?letter=AB",
+		"/v1/games/jump?letter=1",
+		"/v1/games/jump?letter=%C5%BF",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_letter") {
+			t.Fatalf("GET %s = %d (%s), want 400 invalid_letter", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 7. Per-row EXPLAIN QUERY PLAN check: every games access uses USING COVERING INDEX, zero bare SCAN games or TEMP B-TREE.
+	rawDB, err := sql.Open("sqlite", cfg.Storage.DBPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer rawDB.Close()
+
+	for _, q := range []string{
+		`EXPLAIN QUERY PLAN SELECT (SELECT COUNT(1) FROM games) - (SELECT COUNT(1) FROM games WHERE release_type IN ('rom_hack','homebrew','unlicensed','prototype','demo','bios'))`,
+		`EXPLAIN QUERY PLAN SELECT (SELECT COUNT(1) FROM games WHERE sort_title COLLATE NOCASE < 'M') - (SELECT COUNT(1) FROM games WHERE release_type IN ('rom_hack','homebrew','unlicensed','prototype','demo','bios') AND sort_title COLLATE NOCASE < 'M')`,
+	} {
+		rows, err := rawDB.Query(q)
+		if err != nil {
+			t.Fatalf("explain %q: %v", q, err)
+		}
+		var lines []string
+		coveringCount := 0
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err == nil {
+				lines = append(lines, detail)
+				if strings.Contains(detail, "TEMP B-TREE") {
+					t.Fatalf("unexpected TEMP B-TREE in %q:\n%s", q, detail)
+				}
+				if strings.Contains(detail, "games") {
+					if !strings.Contains(detail, "USING COVERING INDEX") {
+						t.Fatalf("non-covering table scan in %q:\n%s", q, detail)
+					}
+					coveringCount++
+				}
+			}
+		}
+		_ = rows.Close()
+		if coveringCount < 2 {
+			t.Fatalf("expected >=2 covering index accesses for %q, got %d:\n%s", q, coveringCount, strings.Join(lines, "\n"))
 		}
 	}
 }

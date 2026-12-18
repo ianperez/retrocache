@@ -12,9 +12,10 @@
     <div class="topbar-inner">
       <div class="brand">
         <img src="/assets/favicon.svg" alt="" class="brand-icon" width="28" height="28">
-        <div>
+        <div class="brand-info">
           <span class="brand-name">RetroCache</span>
           <span id="version-badge" class="badge badge-muted hidden"></span>
+          <button type="button" id="health-pill" class="pill pill-btn pill-muted" aria-live="polite" title="Checks GET /v1/health (HTTP server + SQLite database connectivity)">Checking...</button>
         </div>
       </div>
       <nav class="tabs" role="tablist" aria-label="Dashboard sections">
@@ -24,7 +25,6 @@
         <button type="button" class="tab" role="tab" aria-selected="false" data-tab="admin">Admin</button>
       </nav>
       <div class="status-cluster">
-        <span id="health-pill" class="pill pill-muted">Checking...</span>
         <button type="button" id="refresh-btn" class="btn btn-ghost" title="Refresh stats">Refresh</button>
       </div>
     </div>
@@ -76,7 +76,7 @@
       <div class="two-col">
         <article class="card">
           <div class="card-header">
-            <h2>Metadata &amp; Artwork Providers</h2>
+            <h2>Upstream API Providers</h2>
           </div>
           <div id="providers-list" class="provider-grid"></div>
         </article>
@@ -93,6 +93,15 @@
         </article>
       </div>
 
+      <article id="catalog-sources-card" class="card">
+        <div class="card-header">
+          <h2>Catalog &amp; Pre-Warm Sources</h2>
+          <span id="catalog-sources-badge" class="badge badge-muted">0 active</span>
+        </div>
+        <div id="catalog-sources-list" class="source-grid"></div>
+        <p class="card-note">Primary games reflect each canonical game's highest-priority source; ROM hashes and media track per-source contributions.</p>
+      </article>
+
       <article id="prewarm-overview-card" class="card">
         <div class="card-header">
           <h2>Background Trickle Pre-Warm</h2>
@@ -105,11 +114,16 @@
     <!-- CATALOG TAB -->
     <section id="tab-catalog" class="tab-panel hidden" role="tabpanel">
       <div class="card toolbar">
-        <div class="toolbar-row">
+        <div class="toolbar-row toolbar-search-row">
           <input type="search" id="catalog-search" class="input" placeholder="Search titles, alternate names, descriptions (FTS5)..." aria-label="Search games">
-          <select id="catalog-system" class="select" aria-label="Filter by system">
-            <option value="">All Systems</option>
-          </select>
+          <button type="button" id="catalog-clear" class="btn btn-ghost">Clear</button>
+        </div>
+        <div class="toolbar-row toolbar-filter-row">
+          <div id="catalog-system-wrap" class="combobox">
+            <input type="text" id="catalog-system-input" class="input combobox-input" role="combobox" aria-label="Filter by system" aria-autocomplete="list" aria-expanded="false" aria-controls="catalog-system-listbox" autocomplete="off" placeholder="All Systems (type to filter)...">
+            <button type="button" id="catalog-system-clear" class="combobox-clear hidden" aria-label="Clear system filter" title="Clear system filter">&times;</button>
+            <ul id="catalog-system-listbox" class="combobox-list hidden" role="listbox" aria-label="Systems"></ul>
+          </div>
           <select id="catalog-release-type" class="select" aria-label="Filter by release type">
             <option value="">All Release Types</option>
             <option value="official">Official</option>
@@ -124,33 +138,34 @@
             <input type="checkbox" id="catalog-hide-unofficial" checked>
             <span>Hide unofficial / ROM hacks</span>
           </label>
-          <button type="button" id="catalog-clear" class="btn btn-ghost">Clear</button>
         </div>
+        <div id="catalog-alpha-bar" class="alpha-bar" role="navigation" aria-label="Jump to starting letter"></div>
         <div class="toolbar-meta">
           <span id="catalog-summary" class="muted">Loading catalog...</span>
-          <div class="pager">
-            <button type="button" id="catalog-prev" class="btn btn-ghost" disabled>Previous</button>
-            <span id="catalog-page" class="muted">Page 1</span>
-            <button type="button" id="catalog-next" class="btn btn-ghost" disabled>Next</button>
-          </div>
+          <button type="button" id="catalog-top-btn" class="btn btn-ghost btn-sm hidden">Back to top</button>
         </div>
       </div>
 
-      <div id="catalog-error" class="alert alert-error hidden"></div>
-      <div class="card table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Title</th>
-              <th>System</th>
-              <th>Release</th>
-              <th>Developer</th>
-              <th>Source</th>
-              <th>Provider IDs</th>
-            </tr>
-          </thead>
-          <tbody id="catalog-tbody"></tbody>
-        </table>
+      <div id="catalog-error" class="alert alert-error alert-inline hidden" role="alert"></div>
+      <div id="catalog-table-wrap" class="card vs-card">
+        <div id="catalog-table" class="vs-table" role="table" aria-label="Canonical games catalog" aria-rowcount="1">
+          <div id="catalog-header-wrap" class="vs-header-wrap" role="rowgroup">
+            <div class="vs-header" role="row" aria-rowindex="1">
+              <div class="vs-th" role="columnheader">Title</div>
+              <div class="vs-th" role="columnheader">System</div>
+              <div class="vs-th" role="columnheader">Release</div>
+              <div class="vs-th" role="columnheader">Developer</div>
+              <div class="vs-th" role="columnheader">Source</div>
+              <div class="vs-th" role="columnheader">Provider IDs</div>
+            </div>
+          </div>
+          <div id="catalog-viewport" class="vs-viewport" role="presentation" tabindex="0">
+            <div id="catalog-canvas" class="vs-canvas" role="presentation">
+              <div id="catalog-window" class="vs-window" role="rowgroup"></div>
+            </div>
+          </div>
+        </div>
+        <div id="catalog-empty" class="vs-empty hidden">No matching games found.</div>
       </div>
     </section>
 

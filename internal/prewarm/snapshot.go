@@ -562,13 +562,13 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE games SET
-				canonical_title = ?, normalized_title = ?, alt_titles_json = ?, alt_titles_text = ?,
+				canonical_title = ?, sort_title = ?, normalized_title = ?, alt_titles_json = ?, alt_titles_text = ?,
 				description = ?, release_date = ?, developer = ?, publisher = ?,
 				genres_json = ?, players = ?, rating = ?, region = ?, release_type = ?,
 				screenscraper_id = ?, igdb_id = ?, steamgriddb_id = ?,
 				source_priority = ?, field_sources_json = ?, provider_fetched_at = ?
 			WHERE id = ?
-		`, r.title, storage.NormalizeTitle(r.title), r.altJSON, r.altText,
+		`, r.title, storage.ComputeSortTitle(r.title), storage.NormalizeTitle(r.title), r.altJSON, r.altText,
 			r.desc, nullEmpty(r.relDate), nullEmpty(r.dev), nullEmpty(r.pub),
 			r.genresJSON, nullEmpty(r.players), ratingVal, nullEmpty(r.region), r.releaseType,
 			ssVal, igdbVal, sgdbVal,

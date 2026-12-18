@@ -70,7 +70,14 @@ type searchResponse struct {
 	Items   []storage.Game `json:"items"`
 	Limit   int            `json:"limit"`
 	Offset  int            `json:"offset"`
+	Total   int64          `json:"total"`
 	HasMore bool           `json:"has_more"`
+}
+
+type gameJumpResponse struct {
+	Letter string `json:"letter"`
+	Offset int64  `json:"offset"`
+	Total  int64  `json:"total"`
 }
 
 func (s *Server) handleGameLookup(w http.ResponseWriter, r *http.Request) {
@@ -286,8 +293,8 @@ func (s *Server) handleListGames(w http.ResponseWriter, r *http.Request) {
 	if limit < 1 {
 		limit = 1
 	}
-	if limit > 100 {
-		limit = 100
+	if limit > 200 {
+		limit = 200
 	}
 
 	offset := 0
@@ -297,7 +304,7 @@ func (s *Server) handleListGames(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	items, hasMore, err := s.store.ListGamesFiltered(r.Context(), filter, limit, offset)
+	items, total, hasMore, err := s.store.ListGamesFilteredWithTotal(r.Context(), filter, limit, offset)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
 		return
@@ -306,7 +313,30 @@ func (s *Server) handleListGames(w http.ResponseWriter, r *http.Request) {
 		Items:   items,
 		Limit:   limit,
 		Offset:  offset,
+		Total:   total,
 		HasMore: hasMore,
+	})
+}
+
+func (s *Server) handleGameJump(w http.ResponseWriter, r *http.Request) {
+	letter, ok := storage.NormalizeJumpLetter(r.URL.Query().Get("letter"))
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "invalid_letter", "letter must be '#' (URL-encoded as %23) or a single ASCII letter A-Z", 0)
+		return
+	}
+	filter, ok := s.parseGameListFilter(w, r)
+	if !ok {
+		return
+	}
+	offset, total, err := s.store.FindLetterOffsetFiltered(r.Context(), letter, filter)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		return
+	}
+	writeJSON(w, http.StatusOK, gameJumpResponse{
+		Letter: letter,
+		Offset: offset,
+		Total:  total,
 	})
 }
 
@@ -332,8 +362,8 @@ func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 	if limit < 1 {
 		limit = 1
 	}
-	if limit > 100 {
-		limit = 100
+	if limit > 200 {
+		limit = 200
 	}
 
 	offset := 0
@@ -343,7 +373,7 @@ func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	items, hasMore, err := s.store.SearchGamesFiltered(r.Context(), queryStr, filter, limit, offset)
+	items, total, hasMore, err := s.store.SearchGamesFilteredWithTotal(r.Context(), queryStr, filter, limit, offset)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "search_error", err.Error(), 0)
 		return
@@ -353,6 +383,7 @@ func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 		Items:   items,
 		Limit:   limit,
 		Offset:  offset,
+		Total:   total,
 		HasMore: hasMore,
 	})
 }

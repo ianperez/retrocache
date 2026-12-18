@@ -70,11 +70,18 @@ code {
   gap: 0.65rem;
 }
 
+.brand-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
 .brand-name {
   font-weight: 700;
   font-size: 1.05rem;
   letter-spacing: -0.01em;
-  margin-right: 0.4rem;
 }
 
 .tabs {
@@ -137,7 +144,7 @@ code {
 
 .two-col {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
   gap: 1rem;
 }
 
@@ -191,6 +198,22 @@ code {
   border-radius: 999px;
   border: 1px solid transparent;
   white-space: nowrap;
+}
+
+.pill-btn {
+  appearance: none;
+  font-family: inherit;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.pill-btn:hover {
+  filter: brightness(1.12);
+}
+
+.pill-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .pill-ok, .badge-ok {
@@ -269,6 +292,11 @@ code {
   background: var(--surface-2);
 }
 
+.btn-sm {
+  font-size: 0.8rem;
+  padding: 0.28rem 0.65rem;
+}
+
 .input, .select {
   font: inherit;
   font-size: 0.9rem;
@@ -301,18 +329,348 @@ code {
   flex: 1 1 260px;
 }
 
+.toolbar-search-row {
+  flex-wrap: nowrap;
+}
+
+.toolbar-search-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.toolbar-filter-row {
+  align-items: center;
+}
+
+/* Searchable Systems Combobox */
+.combobox {
+  position: relative;
+  flex: 1 1 280px;
+  min-width: 220px;
+  max-width: 420px;
+}
+
+.combobox-input {
+  width: 100%;
+  padding-right: 2rem;
+}
+
+.combobox-clear {
+  position: absolute;
+  right: 0.35rem;
+  top: 50%;
+  transform: translateY(-50%);
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1.05rem;
+  line-height: 1;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 4px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.combobox-clear:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.combobox-list {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 15;
+  margin: 0;
+  padding: 0.25rem;
+  list-style: none;
+  max-height: 280px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 10px 24px rgba(2, 6, 23, 0.55);
+}
+
+.combobox-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  font-size: 0.88rem;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.combobox-option:hover,
+.combobox-option.active {
+  background: var(--surface-2);
+  color: var(--accent);
+}
+
+.combobox-option-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.combobox-option-meta {
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.combobox-empty {
+  padding: 0.55rem 0.65rem;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+
+/* # A-Z Scroll-Jump Bar */
+.alpha-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  align-items: center;
+}
+
+.alpha-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  min-width: 1.75rem;
+  height: 1.75rem;
+  padding: 0 0.3rem;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.alpha-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
+
+.alpha-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.alpha-btn.active {
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.5);
+}
+
 .toolbar-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
   flex-wrap: wrap;
+  min-height: 1.85rem;
 }
 
-.pager {
+/* Virtual Scroll Catalog */
+.vs-card {
+  --catalog-cols: minmax(240px, 1fr) 110px 104px 150px 96px 124px;
+  padding: 0;
+  overflow: hidden;
+}
+
+.vs-header-wrap {
+  overflow: hidden;
+  border-bottom: 1px solid var(--border);
+  background: #172033;
+}
+
+.vs-viewport {
+  height: clamp(380px, 58vh, 700px);
+  overflow-y: scroll;
+  overflow-x: auto;
+  position: relative;
+}
+
+/* Firefox fallback (declaring scrollbar-color directly on .vs-viewport disables ::-webkit-scrollbar in Chromium 121+) */
+@supports (-moz-appearance: none) {
+  .vs-viewport {
+    scrollbar-width: auto;
+    scrollbar-color: #475569 var(--bg);
+  }
+}
+
+.vs-viewport::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+.vs-viewport::-webkit-scrollbar-track {
+  background: var(--bg);
+}
+
+.vs-viewport::-webkit-scrollbar-thumb {
+  background: #475569;
+  border-radius: 6px;
+  border: 2px solid var(--bg);
+  min-height: 44px;
+}
+
+.vs-viewport::-webkit-scrollbar-thumb:hover {
+  background: #64748b;
+}
+
+.vs-viewport::-webkit-scrollbar-thumb:active {
+  background: var(--accent);
+}
+
+.vs-viewport::-webkit-scrollbar-corner {
+  background: var(--bg);
+}
+
+.vs-viewport:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.vs-header {
+  display: grid;
+  grid-template-columns: var(--catalog-cols);
+  column-gap: 0.5rem;
+  padding: 0 0.85rem;
+  min-width: 880px;
+  height: 40px;
+  align-items: center;
+  background: #172033;
+}
+
+.vs-th {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vs-canvas {
+  position: relative;
+  width: 100%;
+  min-width: 880px;
+  overflow: hidden;
+}
+
+.vs-window {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  will-change: transform;
+}
+
+.vs-row {
+  display: grid;
+  grid-template-columns: var(--catalog-cols);
+  column-gap: 0.5rem;
+  padding: 0 0.85rem;
+  height: 44px;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.89rem;
+  cursor: pointer;
+}
+
+.vs-row:hover {
+  background: rgba(56, 189, 248, 0.07);
+}
+
+.vs-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.vs-cell {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vs-title-cell {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.vs-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vs-date {
+  font-variant-numeric: tabular-nums;
+}
+
+.vs-ids {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  overflow: hidden;
+}
+
+.vs-skeleton {
+  cursor: default;
+}
+
+.vs-skeleton:hover {
+  background: transparent;
+}
+
+.vs-skel-bar {
+  display: block;
+  height: 0.8rem;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.vs-skel-lg {
+  width: 72%;
+}
+
+.vs-skel-md {
+  width: 65%;
+}
+
+.vs-skel-sm {
+  width: 55%;
+}
+
+.vs-empty {
+  padding: 2rem 1.25rem;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.92rem;
 }
 
 .table-wrap {
@@ -378,7 +736,30 @@ code {
 
 .provider-name {
   font-weight: 600;
-  text-transform: capitalize;
+}
+
+.source-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 0.65rem;
+}
+
+.source-name {
+  font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.source-metrics {
+  font-size: 0.82rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.card-note {
+  margin: 0.75rem 0 0;
+  font-size: 0.8rem;
+  color: var(--muted);
 }
 
 .breakdown-list, .kv-list {
@@ -403,12 +784,18 @@ code {
 
 .kv-key {
   color: var(--muted);
+  flex-shrink: 0;
 }
 
 .kv-val {
   font-family: var(--mono);
-  word-break: break-all;
+  overflow-wrap: break-word;
+  min-width: 0;
   text-align: right;
+}
+
+.kv-val-hash {
+  word-break: break-all;
 }
 
 .progress-track {
@@ -499,6 +886,15 @@ code {
   background: rgba(248, 113, 113, 0.12);
   border-color: rgba(248, 113, 113, 0.35);
   color: #fecaca;
+}
+
+.alert-inline {
+  margin-top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
 }
 
 .prewarm-body {
@@ -615,4 +1011,67 @@ code {
 .media-link-box {
   padding: 1.25rem 0.75rem;
   text-align: center;
+}
+
+/* Responsive Breakpoints */
+@media (max-width: 760px) {
+  .topbar-inner {
+    padding: 0.6rem 0.75rem;
+    gap: 0.5rem;
+  }
+
+  .brand {
+    order: 1;
+    flex: 1 1 0;
+    min-width: 0;
+    gap: 0.5rem;
+  }
+
+  .status-cluster {
+    order: 2;
+    flex-shrink: 0;
+  }
+
+  .tabs {
+    order: 3;
+    flex: 1 0 100%;
+    justify-content: space-between;
+  }
+
+  .tab {
+    flex: 1;
+    text-align: center;
+    padding: 0.4rem 0.45rem;
+    font-size: 0.85rem;
+  }
+
+  .combobox {
+    flex: 1 1 100%;
+    max-width: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .container {
+    padding: 0.85rem 0.75rem;
+  }
+
+  .kv-row {
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+
+  .kv-key {
+    flex-shrink: 1;
+  }
+
+  .kv-val {
+    text-align: left;
+  }
+
+  .alpha-btn {
+    min-width: 1.6rem;
+    height: 1.65rem;
+    font-size: 0.74rem;
+  }
 }

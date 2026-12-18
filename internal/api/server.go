@@ -107,6 +107,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/games/lookup", s.handleGameLookup)
 	s.mux.HandleFunc("POST /v1/games/lookup/batch", s.handleGameLookupBatch)
 	s.mux.HandleFunc("GET /v1/games/search", s.handleGameSearch)
+	s.mux.HandleFunc("GET /v1/games/jump", s.handleGameJump)
 	s.mux.HandleFunc("GET /v1/games/{id}", s.handleGetGame)
 	s.mux.HandleFunc("GET /v1/games/{id}/media/{type}", s.handleGetGameMedia)
 

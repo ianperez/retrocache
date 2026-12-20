@@ -464,6 +464,13 @@ func (a *Aggregator) ServeGameMediaV1(
 	}
 
 	forceBypass := provutil.IsRefreshRequested(r)
+	if forceBypass && allowFetch {
+		ck := fmt.Sprintf("media|%d|%s|%s", game.ID, normType, strings.ToLower(strings.TrimSpace(regionParam)))
+		if !a.cooldown.Allow(ck, a.nowFunc(), a.cfg.Server.RefreshCooldown.Duration) {
+			w.Header().Set("X-RetroCache-Refresh", "COOLDOWN")
+			forceBypass = false
+		}
+	}
 	if !forceBypass {
 		asset, err := a.cas.FindGameMediaByType(r.Context(), game.ID, normType, prefs)
 		if err == nil && asset != nil && asset.Blob != nil {

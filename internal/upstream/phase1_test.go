@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -109,39 +110,39 @@ func TestSchedulerPriorityHighDoesNotInheritLowReserveRejection(t *testing.T) {
 		t.Fatalf("Acquire: %v", err)
 	}
 
-	lowEntered := make(chan struct{})
+	// Start PriorityLow call while quota is still under reserve (so pre-check passes).
 	var lowErr error
 	var highVal any
 	var highErr error
 	var fnCalls atomic.Int32
 	var wg sync.WaitGroup
 
-	// Start PriorityLow call while quota is still under reserve (so pre-check passes).
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		close(lowEntered)
 		_, lowErr = sched.Do(ctx, "shared-key", PriorityLow, 5*time.Second, func(ctx context.Context) (any, error) {
 			fnCalls.Add(1)
 			return "ok", nil
 		})
 	}()
-	<-lowEntered
-	time.Sleep(20 * time.Millisecond)
+	waitForSemWaiters(t, sched.sem, 0, 1)
 
 	// Now push quota into the 20% reserve band (17000/20000 = 85% >= 80%).
 	g.UpdateFromUserInfo(ctx, 17000, 20000, 1, "1")
 
 	// Join a PriorityHigh caller onto the same in-flight singleflight key.
+	highStarted := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		close(highStarted)
 		highVal, highErr = sched.Do(ctx, "shared-key", PriorityHigh, 5*time.Second, func(ctx context.Context) (any, error) {
 			fnCalls.Add(1)
 			return "high-ok", nil
 		})
 	}()
-	time.Sleep(20 * time.Millisecond)
+	<-highStarted
+	runtime.Gosched()
 
 	// Release semaphore so PriorityLow hits post-Acquire quota reserve check and fails,
 	// while PriorityHigh retries once and succeeds.
@@ -176,10 +177,11 @@ func TestSchedulerSWRWorkerPanicRecovery(t *testing.T) {
 	}
 	<-panicDone
 
-	// Wait briefly for defer cleanup of swrInQ, then verify worker survived and key can be re-enqueued.
+	// Wait for defer cleanup of swrInQ, then verify worker survived and key can be re-enqueued.
 	followDone := make(chan struct{})
 	var reEnqueued bool
-	for range 20 {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
 		if sched.EnqueueSWR("panic-key", func(ctx context.Context) error {
 			close(followDone)
 			return nil
@@ -187,7 +189,7 @@ func TestSchedulerSWRWorkerPanicRecovery(t *testing.T) {
 			reEnqueued = true
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		runtime.Gosched()
 	}
 	if !reEnqueued {
 		t.Fatalf("expected panic-key to be cleaned from swrInQ and re-enqueueable")

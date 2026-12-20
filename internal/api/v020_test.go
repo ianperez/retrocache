@@ -4,8 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,55 +13,20 @@ import (
 
 	"github.com/ianperez/retrocache/internal/api"
 	"github.com/ianperez/retrocache/internal/config"
-	"github.com/ianperez/retrocache/internal/provider"
-	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
-	"github.com/ianperez/retrocache/internal/upstream"
 	_ "modernc.org/sqlite"
 )
 
 func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 	t.Parallel()
-	tmp := t.TempDir()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	cfg := config.Default()
-	cfg.Storage.DBPath = filepath.Join(tmp, "retrocache.db")
-	cfg.Storage.MediaDir = filepath.Join(tmp, "media")
-	cfg.Server.CORSAllowedOrigins = []string{"https://retroshelf.local"}
-	cfg.Server.UIEnabled = true
-
-	systems, err := config.LoadEmbeddedSystems()
-	if err != nil {
-		t.Fatalf("LoadEmbeddedSystems: %v", err)
-	}
-	rootCtx, cancelRoot := context.WithCancel(context.Background())
-	store, err := storage.Open(rootCtx, cfg.Storage.DBPath, systems)
-	if err != nil {
-		cancelRoot()
-		t.Fatalf("storage.Open: %v", err)
-	}
-	cas, err := storage.NewMediaCAS(store, cfg.Storage.MediaDir, logger)
-	if err != nil {
-		_ = store.Close()
-		cancelRoot()
-		t.Fatalf("NewMediaCAS: %v", err)
-	}
-	flusher := storage.NewHitFlusher(store, logger)
-	quota := upstream.NewQuotaGuard(rootCtx, "screenscraper", store, 2, 20, nil, logger)
-	sched := upstream.NewScheduler(rootCtx, 2, 600, quota, logger)
-	ssClient := screenscraper.NewClient(cfg, upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true}), quota, logger)
-	ssSvc := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, sched, quota, logger)
-	agg := provider.NewAggregator(cfg, store, cas, flusher, systems, ssSvc, nil, nil, nil, logger)
-	defer func() {
-		cancelRoot()
-		sched.Wait()
-		_ = store.Close()
-	}()
-
-	srv := api.NewServer(cfg, store, cas, flusher, systems, ssSvc, agg, quota, logger)
-	srv.SetVersion("0.2.0-test")
-	h := srv.Handler()
+	env := newOfflineAPI(t, func(cfg *config.Config) {
+		cfg.Server.CORSAllowedOrigins = []string{"https://retroshelf.local"}
+		cfg.Server.UIEnabled = true
+	})
+	env.srv.SetVersion("0.2.0-test")
+	cfg, store, cas, flusher, systems, ssSvc, agg, quota, logger := env.cfg, env.store, env.cas, env.flusher, env.systems, env.ssSvc, env.agg, env.quota, env.logger
+	rootCtx := env.ctx
+	h := env.handler
 
 	// 1. Empty catalog returns "items": [] (not null), and empty /v1/stats maps serialize as {} (not null).
 	recEmpty := httptest.NewRecorder()
@@ -140,15 +103,7 @@ func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 	}
 
 	// 3. Verify EXPLAIN QUERY PLAN uses covering browse indexes (zero TEMP B-TREE sorts).
-	rawDB, err := sql.Open("sqlite", cfg.Storage.DBPath)
-	if err != nil {
-		t.Fatalf("open raw sqlite: %v", err)
-	}
-	defer rawDB.Close()
-	for _, tc := range []struct {
-		query     string
-		wantIndex string
-	}{
+	assertIndexUsed(t, cfg.Storage.DBPath, []struct{ query, wantIndex string }{
 		{
 			query:     "EXPLAIN QUERY PLAN SELECT id FROM games ORDER BY sort_title COLLATE NOCASE ASC, id ASC LIMIT 25 OFFSET 0",
 			wantIndex: "idx_games_sort_title",
@@ -157,25 +112,7 @@ func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 			query:     "EXPLAIN QUERY PLAN SELECT id FROM games WHERE system_slug = 'snes' ORDER BY sort_title COLLATE NOCASE ASC, id ASC LIMIT 25 OFFSET 0",
 			wantIndex: "idx_games_system_sort_title",
 		},
-	} {
-		rows, err := rawDB.Query(tc.query)
-		if err != nil {
-			t.Fatalf("explain failed: %v", err)
-		}
-		var plan strings.Builder
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err == nil {
-				plan.WriteString(detail + "\n")
-			}
-		}
-		_ = rows.Close()
-		out := plan.String()
-		if !strings.Contains(out, tc.wantIndex) || strings.Contains(out, "TEMP B-TREE") {
-			t.Fatalf("bad query plan for %q:\n%s", tc.query, out)
-		}
-	}
+	})
 
 	// 4. Verify /v1/stats exposes version.
 	recStats := httptest.NewRecorder()
@@ -261,27 +198,8 @@ func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 
 func TestStatsPerSourceBreakdownsAndIndexes(t *testing.T) {
 	t.Parallel()
-	tmp := t.TempDir()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	systems, err := config.LoadEmbeddedSystems()
-	if err != nil {
-		t.Fatalf("LoadEmbeddedSystems: %v", err)
-	}
-	cfg := config.Default()
-	cfg.Storage.DBPath = filepath.Join(tmp, "retrocache.db")
-	cfg.Storage.MediaDir = filepath.Join(tmp, "media")
-
-	ctx := context.Background()
-	store, err := storage.Open(ctx, cfg.Storage.DBPath, systems)
-	if err != nil {
-		t.Fatalf("storage.Open: %v", err)
-	}
-	defer store.Close()
-
-	cas, err := storage.NewMediaCAS(store, cfg.Storage.MediaDir, logger)
-	if err != nil {
-		t.Fatalf("NewMediaCAS: %v", err)
-	}
+	env := newOfflineAPI(t, nil)
+	ctx, cfg, store, cas := env.ctx, env.cfg, env.store, env.cas
 
 	// Seed mixed-case "LaunchBox" + lowercase "launchbox" + "libretro" games and multi-source hashes.
 	g1, err := store.UpsertGame(ctx, storage.UpsertGameInput{
@@ -348,15 +266,7 @@ func TestStatsPerSourceBreakdownsAndIndexes(t *testing.T) {
 	}
 
 	// Verify EXPLAIN QUERY PLAN uses all three 007_source_stats_indexes without TEMP B-TREE.
-	rawDB, err := sql.Open("sqlite", cfg.Storage.DBPath)
-	if err != nil {
-		t.Fatalf("open raw sqlite: %v", err)
-	}
-	defer rawDB.Close()
-	for _, tc := range []struct {
-		query     string
-		wantIndex string
-	}{
+	assertIndexUsed(t, cfg.Storage.DBPath, []struct{ query, wantIndex string }{
 		{
 			query:     "EXPLAIN QUERY PLAN SELECT source_priority, COUNT(1) FROM games GROUP BY source_priority",
 			wantIndex: "idx_games_source_priority",
@@ -369,65 +279,13 @@ func TestStatsPerSourceBreakdownsAndIndexes(t *testing.T) {
 			query:     "EXPLAIN QUERY PLAN SELECT provider, COUNT(1) FROM media_assets WHERE status_code = 200 AND blob_sha256 IS NOT NULL GROUP BY provider",
 			wantIndex: "idx_media_assets_provider_valid",
 		},
-	} {
-		rows, err := rawDB.Query(tc.query)
-		if err != nil {
-			t.Fatalf("explain failed: %v", err)
-		}
-		var plan strings.Builder
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err == nil {
-				plan.WriteString(detail + "\n")
-			}
-		}
-		_ = rows.Close()
-		out := plan.String()
-		if !strings.Contains(out, tc.wantIndex) || strings.Contains(out, "TEMP B-TREE") {
-			t.Fatalf("bad query plan for %q:\n%s", tc.query, out)
-		}
-	}
+	})
 }
 
 func TestCatalogTotalDeepOffsetAndLetterJump(t *testing.T) {
 	t.Parallel()
-	tmp := t.TempDir()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	systems, err := config.LoadEmbeddedSystems()
-	if err != nil {
-		t.Fatalf("LoadEmbeddedSystems: %v", err)
-	}
-	cfg := config.Default()
-	cfg.Storage.DBPath = filepath.Join(tmp, "retrocache.db")
-	cfg.Storage.MediaDir = filepath.Join(tmp, "media")
-	cfg.Server.UIEnabled = false
-
-	ctx, cancelRoot := context.WithCancel(context.Background())
-	store, err := storage.Open(ctx, cfg.Storage.DBPath, systems)
-	if err != nil {
-		cancelRoot()
-		t.Fatalf("storage.Open: %v", err)
-	}
-	cas, err := storage.NewMediaCAS(store, cfg.Storage.MediaDir, logger)
-	if err != nil {
-		_ = store.Close()
-		cancelRoot()
-		t.Fatalf("NewMediaCAS: %v", err)
-	}
-	flusher := storage.NewHitFlusher(store, logger)
-	quota := upstream.NewQuotaGuard(ctx, "screenscraper", store, 2, 20, nil, logger)
-	sched := upstream.NewScheduler(ctx, 2, 600, quota, logger)
-	ssClient := screenscraper.NewClient(cfg, upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true}), quota, logger)
-	ssSvc := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, sched, quota, logger)
-	agg := provider.NewAggregator(cfg, store, cas, flusher, systems, ssSvc, nil, nil, nil, logger)
-	defer func() {
-		cancelRoot()
-		sched.Wait()
-		_ = store.Close()
-	}()
-	srv := api.NewServer(cfg, store, cas, flusher, systems, ssSvc, agg, quota, logger)
-	h := srv.Handler()
+	env := newOfflineAPI(t, func(cfg *config.Config) { cfg.Server.UIEnabled = false })
+	ctx, cfg, store, h := env.ctx, env.cfg, env.store, env.handler
 
 	// 1. Empty DB must serialize "total":0 explicitly (never omitted) on browse and punctuation-only search.
 	for _, p := range []string{"/v1/games", "/v1/games/search?q=!!!"} {
@@ -662,7 +520,6 @@ func TestCatalogTotalDeepOffsetAndLetterJump(t *testing.T) {
 func TestPhase1ESDELookupMatchHeadersIncludeMediaAndSeedConflict(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	systems, err := config.LoadEmbeddedSystems()
 	if err != nil {
 		t.Fatalf("LoadEmbeddedSystems: %v", err)
@@ -693,26 +550,9 @@ func TestPhase1ESDELookupMatchHeadersIncludeMediaAndSeedConflict(t *testing.T) {
 		cancelRoot()
 		t.Fatalf("storage.Open with conflicting ss-107: %v", err)
 	}
-	cas, err := storage.NewMediaCAS(store, cfg.Storage.MediaDir, logger)
-	if err != nil {
-		_ = store.Close()
-		cancelRoot()
-		t.Fatalf("NewMediaCAS: %v", err)
-	}
-	flusher := storage.NewHitFlusher(store, logger)
-	quota := upstream.NewQuotaGuard(ctx, "screenscraper", store, 2, 20, nil, logger)
+	env := newOfflineAPIWithStore(t, ctx, cancelRoot, cfg, systems, store)
+	cas, quota, h := env.cas, env.quota, env.handler
 	quota.UpdateFromUserInfo(ctx, 12, 20000, 2, "1")
-	sched := upstream.NewScheduler(ctx, 2, 600, quota, logger)
-	ssClient := screenscraper.NewClient(cfg, upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true}), quota, logger)
-	ssSvc := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, sched, quota, logger)
-	agg := provider.NewAggregator(cfg, store, cas, flusher, systems, ssSvc, nil, nil, nil, logger)
-	defer func() {
-		cancelRoot()
-		sched.Wait()
-		_ = store.Close()
-	}()
-	srv := api.NewServer(cfg, store, cas, flusher, systems, ssSvc, agg, quota, logger)
-	h := srv.Handler()
 
 	// Verify satellaview reclaimed screenscraper_id=107 cleanly.
 	var satSSID sql.NullInt64

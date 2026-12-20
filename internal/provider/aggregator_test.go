@@ -50,7 +50,7 @@ func makeJPG(t *testing.T) []byte {
 func TestAggregatorSequentialProvidersAndQuotaFallback(t *testing.T) {
 	pngBytes := makePNG(t)
 	jpgBytes := makeJPG(t)
-	var ssCalls, hashCalls, igdbCalls, sgdbHeroCalls atomic.Int32
+	var ssCalls, hashCalls, igdbCalls, igdbCoverCalls, sgdbHeroCalls atomic.Int32
 
 	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,6 +98,7 @@ func TestAggregatorSequentialProvidersAndQuotaFallback(t *testing.T) {
 			}]`))
 
 		case r.URL.Path == "/igdb/images/t_cover_big/co1smw.jpg":
+			igdbCoverCalls.Add(1)
 			w.Header().Set("Content-Type", "image/jpeg")
 			_, _ = w.Write(jpgBytes)
 
@@ -207,6 +208,19 @@ func TestAggregatorSequentialProvidersAndQuotaFallback(t *testing.T) {
 	agg.ServeGameMediaV1(recCoverHit, reqCoverHit, g2, "covers", "", true)
 	if recCoverHit.Code != http.StatusNotModified {
 		t.Fatalf("expected 304 Not Modified on ETag match, got %d", recCoverHit.Code)
+	}
+
+	// ?refresh=true bypasses top-level cache lookup; immediate repeat hits refresh cooldown and serves HIT!
+	recRefresh := httptest.NewRecorder()
+	agg.ServeGameMediaV1(recRefresh, httptest.NewRequest(http.MethodGet, "/v1/games/1/media/covers?refresh=true", nil), g2, "covers", "", true)
+	if recRefresh.Code != http.StatusOK || recRefresh.Header().Get("X-RetroCache") != "MISS" {
+		t.Fatalf("expected ?refresh=true to bypass top-level cache: code=%d hdr=%q", recRefresh.Code, recRefresh.Header().Get("X-RetroCache"))
+	}
+	recCooldown := httptest.NewRecorder()
+	agg.ServeGameMediaV1(recCooldown, httptest.NewRequest(http.MethodGet, "/v1/games/1/media/covers?refresh=true", nil), g2, "covers", "", true)
+	if recCooldown.Code != http.StatusOK || recCooldown.Header().Get("X-RetroCache") != "HIT" || recCooldown.Header().Get("X-RetroCache-Refresh") != "COOLDOWN" || igdbCoverCalls.Load() != 1 {
+		t.Fatalf("expected immediate repeat ?refresh=true to hit COOLDOWN: code=%d hdr=%q refreshHdr=%q calls=%d",
+			recCooldown.Code, recCooldown.Header().Get("X-RetroCache"), recCooldown.Header().Get("X-RetroCache-Refresh"), igdbCoverCalls.Load())
 	}
 
 	// SteamGridDB hero (fanart) fallback (IGDB has no artworks for this mock -> falls through cleanly to SteamGridDB)!

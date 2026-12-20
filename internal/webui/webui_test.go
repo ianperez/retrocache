@@ -45,16 +45,18 @@ func TestWebUIRoutesHeadersETagAndAllowlist(t *testing.T) {
 		}
 	}
 
-	// 2. If-None-Match returns 304 Not Modified on / and allowlisted assets.
-	for _, tc := range []struct {
+	// 2. If-None-Match returns 304 Not Modified on / and every allowlisted asset in assetManifests.
+	type assetCase struct {
 		path   string
 		wantCT string
-	}{
-		{path: "/", wantCT: "text/html"},
-		{path: "/assets/style.css", wantCT: "text/css"},
-		{path: "/assets/app.js", wantCT: "application/javascript"},
-		{path: "/assets/favicon.svg", wantCT: "image/svg+xml"},
-	} {
+	}
+	cases := make([]assetCase, 0, len(assetManifests)+1)
+	cases = append(cases, assetCase{path: "/", wantCT: "text/html"})
+	for _, m := range assetManifests {
+		ctPrefix, _, _ := strings.Cut(m.contentType, ";")
+		cases = append(cases, assetCase{path: "/assets/" + m.key, wantCT: ctPrefix})
+	}
+	for _, tc := range cases {
 		rec1 := httptest.NewRecorder()
 		mux.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, tc.path, nil))
 		if rec1.Code != http.StatusOK {
@@ -130,10 +132,18 @@ func TestEmbeddedAssetsZeroExternalURLsAndZeroInnerHTML(t *testing.T) {
 		"catalog-summary",
 		"catalog-top-btn",
 		"catalog-table-wrap",
+		"systems-error",
+		"admin-unlock-btn",
 	} {
 		if !strings.Contains(indexHTML, `id="`+id+`"`) {
 			t.Errorf("index.html missing expected element id %q", id)
 		}
+	}
+	if !strings.Contains(indexHTML, `<script type="module" src="/assets/app.js"></script>`) {
+		t.Errorf("index.html missing ES module entrypoint script tag")
+	}
+	if strings.Contains(indexHTML, "crossorigin") {
+		t.Errorf("index.html should omit crossorigin attribute on same-origin module scripts/preloads")
 	}
 	for _, removed := range []string{"catalog-prev", "catalog-next", "catalog-page", `id="catalog-system"`} {
 		if strings.Contains(indexHTML, removed) {

@@ -10,10 +10,15 @@ import (
 	"time"
 )
 
-//go:embed assets/index.html assets/style.css assets/app.js assets/favicon.svg
+//go:embed assets/index.html assets/style.css assets/favicon.svg
+//go:embed assets/app.js assets/state.js assets/dom.js assets/api.js assets/overview.js
+//go:embed assets/systems.js assets/combobox.js assets/catalog.js assets/modal.js assets/admin.js
 var embeddedAssets embed.FS
 
-const uiCSP = "default-src 'self'; img-src 'self'; media-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+const (
+	uiCSP = "default-src 'self'; img-src 'self'; media-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+	jsCT  = "application/javascript; charset=utf-8"
+)
 
 type embeddedFile struct {
 	name        string
@@ -27,12 +32,20 @@ var (
 	allowedAssets  map[string]embeddedFile
 	assetManifests = []struct {
 		key         string
-		path        string
 		contentType string
 	}{
-		{key: "style.css", path: "assets/style.css", contentType: "text/css; charset=utf-8"},
-		{key: "app.js", path: "assets/app.js", contentType: "application/javascript; charset=utf-8"},
-		{key: "favicon.svg", path: "assets/favicon.svg", contentType: "image/svg+xml"},
+		{key: "style.css", contentType: "text/css; charset=utf-8"},
+		{key: "favicon.svg", contentType: "image/svg+xml"},
+		{key: "app.js", contentType: jsCT},
+		{key: "state.js", contentType: jsCT},
+		{key: "dom.js", contentType: jsCT},
+		{key: "api.js", contentType: jsCT},
+		{key: "overview.js", contentType: jsCT},
+		{key: "systems.js", contentType: jsCT},
+		{key: "combobox.js", contentType: jsCT},
+		{key: "catalog.js", contentType: jsCT},
+		{key: "modal.js", contentType: jsCT},
+		{key: "admin.js", contentType: jsCT},
 	}
 )
 
@@ -40,7 +53,7 @@ func init() {
 	indexEntry = mustLoadEmbedded("index.html", "assets/index.html", "text/html; charset=utf-8")
 	allowedAssets = make(map[string]embeddedFile, len(assetManifests))
 	for _, m := range assetManifests {
-		allowedAssets[m.key] = mustLoadEmbedded(m.key, m.path, m.contentType)
+		allowedAssets[m.key] = mustLoadEmbedded(m.key, "assets/"+m.key, m.contentType)
 	}
 }
 
@@ -59,7 +72,7 @@ func mustLoadEmbedded(name, path, contentType string) embeddedFile {
 }
 
 // RegisterRoutes mounts the embedded Web Dashboard strictly on GET /{$} and single-segment
-// GET /assets/{file} (allowlisted to style.css, app.js, favicon.svg — never exposing /assets/index.html
+// GET /assets/{file} (allowlisted via assetManifests — never exposing /assets/index.html
 // or catching unknown API paths).
 func RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", handleIndex)

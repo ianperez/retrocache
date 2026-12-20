@@ -6,12 +6,21 @@
   <title>RetroCache Dashboard</title>
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="stylesheet" href="/assets/style.css">
+  <link rel="modulepreload" href="/assets/state.js">
+  <link rel="modulepreload" href="/assets/dom.js">
+  <link rel="modulepreload" href="/assets/api.js">
+  <link rel="modulepreload" href="/assets/overview.js">
+  <link rel="modulepreload" href="/assets/systems.js">
+  <link rel="modulepreload" href="/assets/combobox.js">
+  <link rel="modulepreload" href="/assets/catalog.js">
+  <link rel="modulepreload" href="/assets/modal.js">
+  <link rel="modulepreload" href="/assets/admin.js">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
-        <img src="/assets/favicon.svg" alt="" class="brand-icon" width="28" height="28">
+        <img src="/assets/favicon.svg" alt="" width="28" height="28">
         <div class="brand-info">
           <span class="brand-name">RetroCache</span>
           <span id="version-badge" class="badge badge-muted hidden"></span>
@@ -19,10 +28,10 @@
         </div>
       </div>
       <nav class="tabs" role="tablist" aria-label="Dashboard sections">
-        <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
-        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="catalog">Catalog</button>
-        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="systems">Systems</button>
-        <button type="button" class="tab" role="tab" aria-selected="false" data-tab="admin">Admin</button>
+        <button type="button" id="tab-btn-overview" class="tab active" role="tab" aria-selected="true" aria-controls="tab-overview" tabindex="0" data-tab="overview">Overview</button>
+        <button type="button" id="tab-btn-catalog" class="tab" role="tab" aria-selected="false" aria-controls="tab-catalog" tabindex="-1" data-tab="catalog">Catalog</button>
+        <button type="button" id="tab-btn-systems" class="tab" role="tab" aria-selected="false" aria-controls="tab-systems" tabindex="-1" data-tab="systems">Systems</button>
+        <button type="button" id="tab-btn-admin" class="tab" role="tab" aria-selected="false" aria-controls="tab-admin" tabindex="-1" data-tab="admin">Admin</button>
       </nav>
       <div class="status-cluster">
         <button type="button" id="refresh-btn" class="btn btn-ghost" title="Refresh stats">Refresh</button>
@@ -32,24 +41,24 @@
 
   <main class="container">
     <!-- OVERVIEW TAB -->
-    <section id="tab-overview" class="tab-panel" role="tabpanel">
-      <div id="overview-error" class="alert alert-error hidden"></div>
+    <section id="tab-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-overview">
+      <div id="overview-error" class="alert alert-error hidden" role="alert"></div>
 
       <div class="kpi-grid">
-        <article class="card kpi">
+        <article class="card">
           <div class="kpi-label">Canonical Games</div>
           <div id="kpi-games" class="kpi-value">—</div>
         </article>
-        <article class="card kpi">
+        <article class="card">
           <div class="kpi-label">ROM Hashes</div>
           <div id="kpi-hashes" class="kpi-value">—</div>
         </article>
-        <article class="card kpi">
+        <article class="card">
           <div class="kpi-label">Cached Media Blobs</div>
           <div id="kpi-blobs" class="kpi-value">—</div>
           <div id="kpi-media-total" class="kpi-sub">—</div>
         </article>
-        <article class="card kpi">
+        <article class="card">
           <div class="kpi-label">Raw Proxy Hits</div>
           <div id="kpi-hits" class="kpi-value">—</div>
           <div id="kpi-raw-rows" class="kpi-sub">—</div>
@@ -69,7 +78,7 @@
             <h2>ScreenScraper Quota</h2>
             <span id="quota-breaker-badge" class="badge badge-muted">—</span>
           </div>
-          <div id="quota-summary" class="quota-body"></div>
+          <div id="quota-summary"></div>
         </article>
       </div>
 
@@ -112,7 +121,7 @@
     </section>
 
     <!-- CATALOG TAB -->
-    <section id="tab-catalog" class="tab-panel hidden" role="tabpanel">
+    <section id="tab-catalog" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-catalog">
       <div class="card toolbar">
         <div class="toolbar-row toolbar-search-row">
           <input type="search" id="catalog-search" class="input" placeholder="Search titles, alternate names, descriptions (FTS5)..." aria-label="Search games">
@@ -148,7 +157,7 @@
 
       <div id="catalog-error" class="alert alert-error alert-inline hidden" role="alert"></div>
       <div id="catalog-table-wrap" class="card vs-card">
-        <div id="catalog-table" class="vs-table" role="table" aria-label="Canonical games catalog" aria-rowcount="1">
+        <div id="catalog-table" role="table" aria-label="Canonical games catalog" aria-rowcount="1">
           <div id="catalog-header-wrap" class="vs-header-wrap" role="rowgroup">
             <div class="vs-header" role="row" aria-rowindex="1">
               <div class="vs-th" role="columnheader">Title</div>
@@ -159,7 +168,7 @@
               <div class="vs-th" role="columnheader">Provider IDs</div>
             </div>
           </div>
-          <div id="catalog-viewport" class="vs-viewport" role="presentation" tabindex="0">
+          <div id="catalog-viewport" class="vs-viewport" tabindex="0" aria-label="Scrollable games catalog">
             <div id="catalog-canvas" class="vs-canvas" role="presentation">
               <div id="catalog-window" class="vs-window" role="rowgroup"></div>
             </div>
@@ -170,7 +179,8 @@
     </section>
 
     <!-- SYSTEMS TAB -->
-    <section id="tab-systems" class="tab-panel hidden" role="tabpanel">
+    <section id="tab-systems" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-systems">
+      <div id="systems-error" class="alert alert-error alert-inline hidden" role="alert"></div>
       <div class="card toolbar">
         <div class="toolbar-row">
           <input type="search" id="systems-filter" class="input" placeholder="Filter systems by name or slug..." aria-label="Filter systems">
@@ -198,7 +208,7 @@
     </section>
 
     <!-- ADMIN TAB -->
-    <section id="tab-admin" class="tab-panel hidden" role="tabpanel">
+    <section id="tab-admin" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-admin">
       <article class="card">
         <div class="card-header">
           <h2>Admin Unlock</h2>
@@ -207,7 +217,7 @@
         <p class="muted">Enter your configured <code>server.api_key</code> (<code>RETROCACHE_API_KEY</code>) to access cache maintenance and background pre-warming. The key is held only in browser <code>sessionStorage</code> and cleared when this tab closes.</p>
         <form id="admin-unlock-form" class="inline-form">
           <input type="password" id="admin-key-input" class="input" placeholder="Admin API Key" autocomplete="off" required>
-          <button type="submit" class="btn btn-primary">Unlock</button>
+          <button type="submit" id="admin-unlock-btn" class="btn btn-primary">Unlock</button>
           <button type="button" id="admin-lock-btn" class="btn btn-ghost hidden">Lock</button>
         </form>
         <div id="admin-auth-msg" class="alert hidden"></div>
@@ -283,6 +293,6 @@
     </div>
   </div>
 
-  <script src="/assets/app.js" defer></script>
+  <script type="module" src="/assets/app.js"></script>
 </body>
 </html>

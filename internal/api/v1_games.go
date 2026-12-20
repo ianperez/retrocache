@@ -176,48 +176,88 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	queries := make([]storage.LookupQuery, len(req.Items))
+	invalidItem := make([]bool, len(req.Items))
+	validIndices := make([]int, 0, len(req.Items))
+	validQueries := make([]storage.LookupQuery, 0, len(req.Items))
 	for i, item := range req.Items {
-		slug := item.System
-		if resolved, ok := s.systems.ResolveSlug(slug); ok {
-			slug = resolved
+		slug := strings.TrimSpace(item.System)
+		if s.systems != nil {
+			if resolved, ok := s.systems.ResolveSlug(slug); ok {
+				slug = resolved
+			}
 		}
-		queries[i] = storage.LookupQuery{
+		lq := storage.LookupQuery{
 			ScreenScraperID: item.ScreenScraperID,
 			IGDBID:          item.IGDBID,
 			SteamGridDBID:   item.SteamGridDBID,
 			SystemSlug:      slug,
-			CRC32:           item.CRC32,
-			MD5:             item.MD5,
-			SHA1:            item.SHA1,
+			CRC32:           strings.TrimSpace(item.CRC32),
+			MD5:             strings.TrimSpace(item.MD5),
+			SHA1:            strings.TrimSpace(item.SHA1),
 			RomSize:         item.Size,
-			RomFilename:     item.Filename,
+			RomFilename:     strings.TrimSpace(item.Filename),
+		}
+		queries[i] = lq
+		if lq.ScreenScraperID <= 0 && lq.IGDBID <= 0 && lq.SteamGridDBID <= 0 && lq.CRC32 == "" && lq.MD5 == "" && lq.SHA1 == "" && lq.RomFilename == "" {
+			invalidItem[i] = true
+			continue
+		}
+		validIndices = append(validIndices, i)
+		validQueries = append(validQueries, lq)
+	}
+
+	// Execute all valid local cache lookups in a single read-only SQLite transaction.
+	games := make([]*storage.Game, len(req.Items))
+	if len(validQueries) > 0 {
+		lookedUp, err := s.store.LookupGamesBatch(r.Context(), validQueries)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+			return
+		}
+		for j, idx := range validIndices {
+			games[idx] = lookedUp[j]
 		}
 	}
 
-	// Execute all local cache lookups in a single read-only SQLite transaction.
-	games, err := s.store.LookupGamesBatch(r.Context(), queries)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
-		return
+	// Batch-load media summaries for all local hits to avoid N+1 SQLite queries.
+	hitIDs := make([]int64, 0, len(validIndices))
+	for _, g := range games {
+		if g != nil {
+			hitIDs = append(hitIDs, g.ID)
+		}
+	}
+	var mediaByGame map[int64][]storage.MediaAsset
+	if len(hitIDs) > 0 {
+		var merr error
+		mediaByGame, merr = s.cas.ListGameMediaBatch(r.Context(), hitIDs)
+		if merr != nil {
+			writeAPIError(w, http.StatusInternalServerError, "storage_error", merr.Error(), 0)
+			return
+		}
 	}
 
 	results := make([]batchLookupResult, len(req.Items))
 	inlineFetches := 0
 
 	for i, g := range games {
-		if g != nil {
-			detail, derr := s.buildGameDetail(r, g)
-			if derr != nil {
-				results[i] = batchLookupResult{
-					Status: "error",
-					Error:  &APIErrorBody{Code: "storage_error", Message: derr.Error()},
-				}
-				continue
+		if invalidItem[i] {
+			results[i] = batchLookupResult{
+				Status: "error",
+				Error: &APIErrorBody{
+					Code:    "invalid_query",
+					Message: "provide at least one of sha1, md5, crc32, filename, screenscraper_id, igdb_id, or steamgriddb_id",
+				},
 			}
+			continue
+		}
+		if g != nil {
 			results[i] = batchLookupResult{
 				Status:      "hit",
 				CacheStatus: "HIT",
-				Game:        detail,
+				Game: &GameDetailResponse{
+					Game:  g,
+					Media: buildMediaSummaries(g.ID, mediaByGame[g.ID]),
+				},
 			}
 			continue
 		}
@@ -232,7 +272,7 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 			)
 			if s.agg != nil {
 				fetched, status, ferr = s.agg.LookupGameV1(r.Context(), queries[i], true, false, nil)
-			} else {
+			} else if s.ss != nil {
 				fetched, status, ferr = s.ss.LookupGameV1(r.Context(), queries[i], true, false)
 			}
 			if ferr != nil {
@@ -249,7 +289,14 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if fetched != nil {
-				detail, _ := s.buildGameDetail(r, fetched)
+				detail, derr := s.buildGameDetail(r, fetched)
+				if derr != nil {
+					results[i] = batchLookupResult{
+						Status: "error",
+						Error:  &APIErrorBody{Code: "storage_error", Message: logging.RedactString(derr.Error())},
+					}
+					continue
+				}
 				results[i] = batchLookupResult{
 					Status:      "hit",
 					CacheStatus: status,
@@ -265,6 +312,7 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.setQuotaHeaders(w)
 	writeJSON(w, http.StatusOK, batchLookupResponse{Results: results})
 }
 

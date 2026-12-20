@@ -20,7 +20,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/ianperez/retrocache/internal/config"
@@ -489,7 +488,7 @@ func StreamDAT(r io.Reader, onHeader func(name string) error, onGame func(DATGam
 		if err != nil {
 			return err
 		}
-		if !unicode.IsSpace(rune(b)) {
+		if !isASCIIWhitespace(b) {
 			_ = br.UnreadByte()
 			if b == '<' {
 				return streamLogiqxXMLDAT(br, onHeader, onGame)
@@ -630,14 +629,26 @@ var cp1252Extra = [32]rune{
 }
 
 type win1252ToUTF8Reader struct {
-	src io.Reader
-	buf bytes.Buffer
-	raw [4096]byte
+	src        io.Reader
+	buf        bytes.Buffer
+	raw        [4096]byte
+	pendingErr error
 }
 
 func (r *win1252ToUTF8Reader) Read(p []byte) (int, error) {
 	if r.buf.Len() > 0 {
-		return r.buf.Read(p)
+		n, _ := r.buf.Read(p)
+		if r.buf.Len() == 0 && r.pendingErr != nil {
+			err := r.pendingErr
+			r.pendingErr = nil
+			return n, err
+		}
+		return n, nil
+	}
+	if r.pendingErr != nil {
+		err := r.pendingErr
+		r.pendingErr = nil
+		return 0, err
 	}
 	n, err := r.src.Read(r.raw[:])
 	if n > 0 {
@@ -657,6 +668,10 @@ func (r *win1252ToUTF8Reader) Read(p []byte) (int, error) {
 			r.buf.Write(enc[:w])
 		}
 		readN, _ := r.buf.Read(p)
+		if r.buf.Len() == 0 {
+			return readN, err
+		}
+		r.pendingErr = err
 		return readN, nil
 	}
 	return 0, err
@@ -990,6 +1005,10 @@ func (t *datTokenizer) skipBlock() error {
 	return nil
 }
 
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
 func (t *datTokenizer) next() (string, error) {
 	for {
 		b, err := t.r.ReadByte()
@@ -999,13 +1018,19 @@ func (t *datTokenizer) next() (string, error) {
 		if b == '#' {
 			for {
 				cb, cerr := t.r.ReadByte()
-				if cerr != nil || cb == '\n' {
+				if cerr != nil {
+					if errors.Is(cerr, io.EOF) {
+						return "", io.EOF
+					}
+					return "", cerr
+				}
+				if cb == '\n' {
 					break
 				}
 			}
 			continue
 		}
-		if unicode.IsSpace(rune(b)) {
+		if isASCIIWhitespace(b) {
 			continue
 		}
 		if b == '(' || b == ')' {
@@ -1016,13 +1041,20 @@ func (t *datTokenizer) next() (string, error) {
 			for {
 				cb, cerr := t.r.ReadByte()
 				if cerr != nil {
-					return buf.String(), nil
+					if errors.Is(cerr, io.EOF) {
+						return buf.String(), nil
+					}
+					return "", cerr
 				}
 				if cb == '\\' {
 					nb, nerr := t.r.ReadByte()
-					if nerr == nil {
-						buf.WriteByte(nb)
+					if nerr != nil {
+						if errors.Is(nerr, io.EOF) {
+							return buf.String(), nil
+						}
+						return "", nerr
 					}
+					buf.WriteByte(nb)
 					continue
 				}
 				if cb == '"' {
@@ -1037,9 +1069,12 @@ func (t *datTokenizer) next() (string, error) {
 		for {
 			cb, cerr := t.r.ReadByte()
 			if cerr != nil {
-				return buf.String(), nil
+				if errors.Is(cerr, io.EOF) {
+					return buf.String(), nil
+				}
+				return "", cerr
 			}
-			if unicode.IsSpace(rune(cb)) || cb == '(' || cb == ')' || cb == '"' {
+			if isASCIIWhitespace(cb) || cb == '(' || cb == ')' || cb == '"' {
 				_ = t.r.UnreadByte()
 				return buf.String(), nil
 			}

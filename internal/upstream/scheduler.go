@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -96,35 +97,53 @@ func (s *Scheduler) Do(
 		taskTimeout = 30 * time.Second
 	}
 
-	ch := s.sf.DoChan(key, func() (any, error) {
-		workCtx, cancel := context.WithTimeout(s.rootCtx, taskTimeout)
-		defer cancel()
+	for attempt := range 2 {
+		ch := s.sf.DoChan(key, func() (any, error) {
+			workCtx, cancel := context.WithTimeout(s.rootCtx, taskTimeout)
+			defer cancel()
 
-		if err := s.sem.Acquire(workCtx, prio); err != nil {
-			return nil, err
-		}
-		defer s.sem.Release()
-
-		// Re-check circuit breaker after waiting for a semaphore slot.
-		if s.quota != nil {
-			if err := s.quota.Allow(prio); err != nil {
+			if err := s.sem.Acquire(workCtx, prio); err != nil {
 				return nil, err
 			}
+			defer s.sem.Release()
+
+			// Re-check circuit breaker after waiting for a semaphore slot.
+			if s.quota != nil {
+				if err := s.quota.Allow(prio); err != nil {
+					return nil, err
+				}
+			}
+
+			if err := s.limiter.Wait(workCtx); err != nil {
+				return nil, err
+			}
+
+			return fn(workCtx)
+		})
+
+		select {
+		case res := <-ch:
+			// If a PriorityHigh caller coalesced onto an in-flight PriorityLow call that was rejected
+			// solely because of the background quota reserve, retry once as PriorityHigh.
+			if attempt == 0 && prio == PriorityHigh && res.Err != nil {
+				if qErr, ok := IsQuotaCircuitOpen(res.Err); ok && qErr.Reason == "daily_quota_reserve_reached" {
+					if err := reqCtx.Err(); err != nil {
+						return nil, err
+					}
+					if s.quota != nil {
+						if err := s.quota.Allow(prio); err != nil {
+							return nil, err
+						}
+					}
+					continue
+				}
+			}
+			return res.Val, res.Err
+		case <-reqCtx.Done():
+			return nil, reqCtx.Err()
 		}
-
-		if err := s.limiter.Wait(workCtx); err != nil {
-			return nil, err
-		}
-
-		return fn(workCtx)
-	})
-
-	select {
-	case res := <-ch:
-		return res.Val, res.Err
-	case <-reqCtx.Done():
-		return nil, reqCtx.Err()
 	}
+	return nil, nil
 }
 
 // EnqueueSWR schedules a deduplicated, bounded PriorityLow background refresh.
@@ -163,6 +182,9 @@ func (s *Scheduler) swrWorker() {
 		case job := <-s.swrQueue:
 			func() {
 				defer func() {
+					if pv := recover(); pv != nil {
+						s.logger.Error("swr worker panic", "key", job.key, "panic", fmt.Sprint(pv))
+					}
 					s.swrMu.Lock()
 					delete(s.swrInQ, job.key)
 					s.swrMu.Unlock()

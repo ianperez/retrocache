@@ -169,6 +169,9 @@ func (a *Aggregator) PrewarmGameLowPriority(
 	}
 	switch prov {
 	case "screenscraper":
+		if a.ss == nil {
+			return screenscraper.PrewarmResult{}, fmt.Errorf("screenscraper provider is not configured")
+		}
 		return a.ss.PrewarmGameLowPriority(ctx, q, mediaTypes)
 
 	case "hasheous":
@@ -628,7 +631,11 @@ func (a *Aggregator) buildCooldownKey(q storage.LookupQuery, providers []string)
 	copy(sortedProvs, providers)
 	sort.Strings(sortedProvs)
 	raw := fmt.Sprintf("v1|%s|%s|%s|%s|%s|%d|%d|%d|%s",
-		q.SystemSlug, q.SHA1, q.MD5, q.CRC32, q.RomFilename,
+		strings.ToLower(strings.TrimSpace(q.SystemSlug)),
+		storage.NormalizeHexLower(q.SHA1),
+		storage.NormalizeHexLower(q.MD5),
+		storage.NormalizeCRC32(q.CRC32),
+		storage.NormalizeFilename(q.RomFilename),
 		q.ScreenScraperID, q.IGDBID, q.SteamGridDBID,
 		strings.Join(sortedProvs, ","),
 	)

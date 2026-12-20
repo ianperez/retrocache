@@ -58,9 +58,10 @@ func LoadEmbeddedSystems() (*SystemRegistry, error) {
 		byLibretro:  make(map[string]string, len(parsed.Systems)),
 		byLaunchBox: make(map[string]string, len(parsed.Systems)),
 	}
-	for _, sys := range parsed.Systems {
-		slug := strings.ToLower(strings.TrimSpace(sys.Slug))
-		sys.Slug = slug
+	for i := range parsed.Systems {
+		slug := strings.ToLower(strings.TrimSpace(parsed.Systems[i].Slug))
+		parsed.Systems[i].Slug = slug
+		sys := parsed.Systems[i]
 		reg.bySlug[slug] = sys
 		reg.byAlias[slug] = slug
 		if sys.ScreenScraperID > 0 {
@@ -173,9 +174,9 @@ var (
 	}
 
 	screenScraperToESDE = map[string]string{
-		"box-2D":           "covers",
-		"box-3D":           "3dboxes",
-		"box-2D-back":      "backcovers",
+		"box-2d":           "covers",
+		"box-3d":           "3dboxes",
+		"box-2d-back":      "backcovers",
 		"ss":               "screenshots",
 		"sstitle":          "titlescreens",
 		"wheel":            "marquees",
@@ -184,7 +185,7 @@ var (
 		"screenmarquee":    "marquees",
 		"mixrbv2":          "miximages",
 		"mixrbv1":          "miximages",
-		"support-2D":       "physicalmedia",
+		"support-2d":       "physicalmedia",
 		"support-texture":  "physicalmedia",
 		"fanart":           "fanart",
 		"icon":             "icons",
@@ -206,11 +207,5 @@ func ResolveMediaType(input string) string {
 
 // ESDEMediaAlias returns the ES-DE downloaded_media folder name for a ScreenScraper media type, if known.
 func ESDEMediaAlias(ssMediaType string) string {
-	if alias, ok := screenScraperToESDE[ssMediaType]; ok {
-		return alias
-	}
-	if alias, ok := screenScraperToESDE[strings.ToLower(ssMediaType)]; ok {
-		return alias
-	}
-	return ""
+	return screenScraperToESDE[strings.ToLower(strings.TrimSpace(ssMediaType))]
 }

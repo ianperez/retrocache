@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -130,9 +131,9 @@ func (s *Server) registerRoutes() {
 // Handler returns the root http.Handler wrapped with recovery, CORS, and structured access logging.
 func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
+	h = s.recoverMiddleware(h)
 	h = s.corsMiddleware(h)
 	h = s.loggingMiddleware(h)
-	h = s.recoverMiddleware(h)
 	return h
 }
 
@@ -175,10 +176,10 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Origin")
 		origin := r.Header.Get("Origin")
 		if origin != "" && isOriginAllowed(origin, allowed) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, If-None-Match")
 			w.Header().Set("Access-Control-Expose-Headers", "ETag, X-RetroCache, X-RetroCache-Refresh, X-RetroCache-Match, X-RetroCache-Quota-Used, X-RetroCache-Quota-Max, X-RetroCache-Error, Retry-After")
@@ -202,17 +203,43 @@ func isOriginAllowed(origin string, allowed []string) bool {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
-	bytes  int
+	status      int
+	bytes       int64
+	wroteHeader bool
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
+	if sr.wroteHeader {
+		return
+	}
+	sr.wroteHeader = true
 	sr.status = code
 	sr.ResponseWriter.WriteHeader(code)
 }
 
 func (sr *statusRecorder) Write(b []byte) (int, error) {
+	if !sr.wroteHeader {
+		sr.WriteHeader(http.StatusOK)
+	}
 	n, err := sr.ResponseWriter.Write(b)
+	sr.bytes += int64(n)
+	return n, err
+}
+
+func (sr *statusRecorder) ReadFrom(r io.Reader) (int64, error) {
+	if !sr.wroteHeader {
+		sr.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := sr.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(r)
+		sr.bytes += n
+		return n, err
+	}
+	n, err := io.Copy(sr.ResponseWriter, r)
 	sr.bytes += n
 	return n, err
 }
@@ -236,13 +263,22 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec, ok := w.(*statusRecorder)
+		if !ok {
+			rec = &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		}
 		defer func() {
-			if rec := recover(); rec != nil {
-				s.logger.Error("http handler panic", "path", r.URL.Path, "panic", fmt.Sprint(rec))
-				writeAPIError(w, http.StatusInternalServerError, "internal_error", "unexpected server error", 0)
+			if pv := recover(); pv != nil {
+				if pv == http.ErrAbortHandler {
+					panic(pv)
+				}
+				s.logger.Error("http handler panic", "path", r.URL.Path, "panic", fmt.Sprint(pv))
+				if !rec.wroteHeader {
+					writeAPIError(rec, http.StatusInternalServerError, "internal_error", "unexpected server error", 0)
+				}
 			}
 		}()
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(rec, r)
 	})
 }
 

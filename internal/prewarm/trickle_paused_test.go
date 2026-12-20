@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ianperez/retrocache/internal/config"
+	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
 )
 
@@ -28,7 +29,7 @@ func TestTrickleStoppedPausedQuotaDoesNotBlockNewJob(t *testing.T) {
 	}
 	defer store.Close()
 
-	mgr := NewTrickleManager(ctx, store, systems, nil, logger)
+	mgr := NewTrickleManager(ctx, store, systems, &screenscraper.Service{}, logger)
 	// Simulate a non-daemon job that stopped in paused_quota (finishWithState sets finished_at > 0 and cancelJob = nil).
 	mgr.finishWithState("paused_quota", "quota reserve reached")
 

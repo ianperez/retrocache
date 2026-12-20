@@ -3,6 +3,7 @@ package mitm
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -31,17 +32,43 @@ func expectedHostFromContext(ctx context.Context) string {
 
 type mitmStatusRecorder struct {
 	http.ResponseWriter
-	status int
-	bytes  int
+	status      int
+	bytes       int64
+	wroteHeader bool
+}
+
+func (sr *mitmStatusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
 }
 
 func (sr *mitmStatusRecorder) WriteHeader(code int) {
+	if sr.wroteHeader {
+		return
+	}
+	sr.wroteHeader = true
 	sr.status = code
 	sr.ResponseWriter.WriteHeader(code)
 }
 
 func (sr *mitmStatusRecorder) Write(b []byte) (int, error) {
+	if !sr.wroteHeader {
+		sr.WriteHeader(http.StatusOK)
+	}
 	n, err := sr.ResponseWriter.Write(b)
+	sr.bytes += int64(n)
+	return n, err
+}
+
+func (sr *mitmStatusRecorder) ReadFrom(r io.Reader) (int64, error) {
+	if !sr.wroteHeader {
+		sr.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := sr.ResponseWriter.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(r)
+		sr.bytes += n
+		return n, err
+	}
+	n, err := io.Copy(sr.ResponseWriter, r)
 	sr.bytes += n
 	return n, err
 }
@@ -56,12 +83,17 @@ func newDispatcher(ca *CA, ss *screenscraper.Service, logger *slog.Logger) http.
 		rec := &mitmStatusRecorder{ResponseWriter: w, status: http.StatusOK}
 		defer func() {
 			if pv := recover(); pv != nil {
+				if pv == http.ErrAbortHandler {
+					panic(pv)
+				}
 				logger.Error("mitm handler panic",
 					"mode", "mitm",
 					"path", r.URL.Path,
 					"panic", fmt.Sprint(pv),
 				)
-				http.Error(rec, "internal server error", http.StatusInternalServerError)
+				if !rec.wroteHeader {
+					http.Error(rec, "internal server error", http.StatusInternalServerError)
+				}
 			}
 		}()
 

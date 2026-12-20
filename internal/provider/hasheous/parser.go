@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -126,9 +128,9 @@ func ExtractUpsertInput(
 			seenKeys[k] = struct{}{}
 		}
 	}
-	for k, entries := range resp.Signatures {
+	for _, k := range slices.Sorted(maps.Keys(resp.Signatures)) {
 		if _, done := seenKeys[k]; !done {
-			orderedSigs = append(orderedSigs, entries...)
+			orderedSigs = append(orderedSigs, resp.Signatures[k]...)
 		}
 	}
 
@@ -140,8 +142,10 @@ func ExtractUpsertInput(
 		if title == "" && strings.TrimSpace(sig.Game.Name) != "" {
 			title = strings.TrimSpace(sig.Game.Name)
 		}
-		if year == "" && len(strings.TrimSpace(sig.Game.Year)) == 4 {
-			year = strings.TrimSpace(sig.Game.Year)
+		if year == "" {
+			if y := strings.TrimSpace(sig.Game.Year); isFourDigitYear(y) {
+				year = y
+			}
 		}
 		if publisher == "" && strings.TrimSpace(sig.Game.Publisher) != "" {
 			publisher = strings.TrimSpace(sig.Game.Publisher)
@@ -234,4 +238,16 @@ func ExtractUpsertInput(
 	in.ReleaseDate = year
 	in.Publisher = publisher
 	return in
+}
+
+func isFourDigitYear(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }

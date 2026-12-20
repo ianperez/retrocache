@@ -45,7 +45,7 @@ func (s *Store) UpsertGamesBatch(ctx context.Context, inputs []UpsertGameInput) 
 
 	for _, in := range inputs {
 		if ctx.Err() != nil {
-			return res, ctx.Err()
+			return BulkUpsertResult{}, ctx.Err()
 		}
 		if strings.TrimSpace(in.CanonicalTitle) == "" {
 			res.Skipped++
@@ -63,7 +63,7 @@ func (s *Store) UpsertGamesBatch(ctx context.Context, inputs []UpsertGameInput) 
 		if !ok {
 			slug, err = EnsureSystemTx(ctx, tx, in.SystemSlug, in.SystemDisplayName, in.ScreenScraperSysID)
 			if err != nil {
-				return res, fmt.Errorf("ensure system %q: %w", in.SystemSlug, err)
+				return BulkUpsertResult{}, fmt.Errorf("ensure system %q: %w", in.SystemSlug, err)
 			}
 			ensuredSystems[sysKey] = slug
 		}
@@ -72,7 +72,7 @@ func (s *Store) UpsertGamesBatch(ctx context.Context, inputs []UpsertGameInput) 
 		normTitle := NormalizeTitle(in.CanonicalTitle)
 		existing, err := findExistingGameTx(ctx, tx, in, normTitle)
 		if err != nil {
-			return res, err
+			return BulkUpsertResult{}, err
 		}
 
 		var gameID int64
@@ -80,7 +80,7 @@ func (s *Store) UpsertGamesBatch(ctx context.Context, inputs []UpsertGameInput) 
 		if existing == nil {
 			gameID, err = insertGameTx(ctx, tx, in, normTitle, now)
 			if err != nil {
-				return res, err
+				return BulkUpsertResult{}, err
 			}
 			res.Inserted++
 		} else {
@@ -88,22 +88,23 @@ func (s *Store) UpsertGamesBatch(ctx context.Context, inputs []UpsertGameInput) 
 			targetSlug = existing.SystemSlug
 			if !in.PreserveExistingFields {
 				if err := mergeAndUpdateGameTx(ctx, tx, existing, in, normTitle, now); err != nil {
-					return res, err
+					return BulkUpsertResult{}, err
 				}
 			}
 			res.Merged++
 		}
 
 		if len(in.RomHashes) > 0 {
-			if err := insertRomHashesTx(ctx, tx, gameID, targetSlug, in.Source, in.RomHashes); err != nil {
-				return res, err
+			added, err := insertRomHashesTx(ctx, tx, gameID, targetSlug, in.Source, in.RomHashes)
+			if err != nil {
+				return BulkUpsertResult{}, err
 			}
-			res.HashesAdded += len(in.RomHashes)
+			res.HashesAdded += added
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return res, err
+		return BulkUpsertResult{}, err
 	}
 	return res, nil
 }
@@ -126,14 +127,14 @@ func (s *Store) AppendAltTitlesByLaunchBoxID(ctx context.Context, alts map[int64
 	matchedIDs := make(map[int64]struct{}, len(alts))
 	for lbID, newNames := range alts {
 		if ctx.Err() != nil {
-			return updated, ctx.Err()
+			return 0, ctx.Err()
 		}
 		if lbID <= 0 || len(newNames) == 0 {
 			continue
 		}
 		g, err := getGameWhereTx(ctx, tx, `WHERE launchbox_id = ?`, lbID)
 		if err != nil {
-			return updated, err
+			return 0, err
 		}
 		if g == nil {
 			continue
@@ -142,7 +143,7 @@ func (s *Store) AppendAltTitlesByLaunchBoxID(ctx context.Context, alts map[int64
 		merged := dedupeStrings(append(g.AltTitles, newNames...))
 		if len(merged) == len(g.AltTitles) {
 			if err := syncGameAltTitlesTx(ctx, tx, g.ID, g.SystemSlug, merged); err != nil {
-				return updated, err
+				return 0, err
 			}
 			continue
 		}
@@ -158,16 +159,16 @@ func (s *Store) AppendAltTitlesByLaunchBoxID(ctx context.Context, alts map[int64
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE games SET alt_titles_json = ?, alt_titles_text = ?, field_sources_json = ?, updated_at = ? WHERE id = ?
 		`, string(altJSON), altText, string(fsJSON), now, g.ID); err != nil {
-			return updated, err
+			return 0, err
 		}
 		if err := syncGameAltTitlesTx(ctx, tx, g.ID, g.SystemSlug, merged); err != nil {
-			return updated, err
+			return 0, err
 		}
 		updated++
 	}
 
 	if err := tx.Commit(); err != nil {
-		return updated, err
+		return 0, err
 	}
 
 	if len(matchedIDs) > 0 {

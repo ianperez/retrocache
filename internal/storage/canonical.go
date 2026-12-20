@@ -503,7 +503,7 @@ func (s *Store) UpsertGameWithStatus(ctx context.Context, in UpsertGameInput) (i
 		}
 	}
 
-	if err := insertRomHashesTx(ctx, tx, gameID, targetSlug, in.Source, in.RomHashes); err != nil {
+	if _, err := insertRomHashesTx(ctx, tx, gameID, targetSlug, in.Source, in.RomHashes); err != nil {
 		return 0, false, err
 	}
 
@@ -1242,19 +1242,20 @@ func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertG
 	return nil
 }
 
-func insertRomHashesTx(ctx context.Context, tx *sql.Tx, gameID int64, systemSlug, defaultSource string, hashes []RomHash) error {
+func insertRomHashesTx(ctx context.Context, tx *sql.Tx, gameID int64, systemSlug, defaultSource string, hashes []RomHash) (int, error) {
 	if len(hashes) == 0 {
-		return nil
+		return 0, nil
 	}
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT OR IGNORE INTO rom_hashes (game_id, system_slug, crc32, md5, sha1, rom_size, rom_filename, source)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer stmt.Close()
 
+	added := 0
 	for _, h := range hashes {
 		crc := NormalizeCRC32(h.CRC32)
 		md5 := NormalizeHexLower(h.MD5)
@@ -1271,11 +1272,15 @@ func insertRomHashesTx(ctx context.Context, tx *sql.Tx, gameID int64, systemSlug
 		if h.RomSize > 0 {
 			sizeVal = h.RomSize
 		}
-		if _, err := stmt.ExecContext(ctx, gameID, systemSlug, nullStr(crc), nullStr(md5), nullStr(sha1), sizeVal, nullStr(fname), src); err != nil {
-			return err
+		res, err := stmt.ExecContext(ctx, gameID, systemSlug, nullStr(crc), nullStr(md5), nullStr(sha1), sizeVal, nullStr(fname), src)
+		if err != nil {
+			return added, err
+		}
+		if n, err := res.RowsAffected(); err == nil && n > 0 {
+			added += int(n)
 		}
 	}
-	return nil
+	return added, nil
 }
 
 // LookupGame resolves a canonical game using strict precedence:

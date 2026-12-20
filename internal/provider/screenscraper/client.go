@@ -149,7 +149,9 @@ func (c *Client) OpenMediaStream(ctx context.Context, targetURL string) (*http.R
 			}
 		}
 
-		c.quota.RecordUpstreamStatus(ctx, resp.StatusCode)
+		if c.quota != nil {
+			c.quota.RecordUpstreamStatus(ctx, resp.StatusCode)
+		}
 		return resp, nil
 	}
 	return nil, redactError(lastErr)
@@ -193,7 +195,9 @@ func (c *Client) doWithRetry(ctx context.Context, targetURL string) (*UpstreamRe
 			}
 		}
 
-		c.quota.RecordUpstreamStatus(ctx, resp.StatusCode)
+		if c.quota != nil {
+			c.quota.RecordUpstreamStatus(ctx, resp.StatusCode)
+		}
 		return &UpstreamResponse{
 			StatusCode:  resp.StatusCode,
 			ContentType: resp.Header.Get("Content-Type"),

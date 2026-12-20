@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ianperez/retrocache/internal/config"
@@ -67,6 +68,7 @@ type TrickleManager struct {
 	status    TrickleStatus
 	cancelJob context.CancelFunc
 	wg        sync.WaitGroup
+	jobSeq    atomic.Uint64
 }
 
 // NewTrickleManager creates a TrickleManager bound to rootCtx.
@@ -92,7 +94,14 @@ func NewTrickleManager(
 
 // SetAggregator attaches a multi-provider Aggregator to enable --provider hasheous|igdb prewarming.
 func (m *TrickleManager) SetAggregator(agg *provider.Aggregator) {
+	m.mu.Lock()
 	m.agg = agg
+	m.mu.Unlock()
+}
+
+func (m *TrickleManager) nextJobID(now time.Time) string {
+	seq := m.jobSeq.Add(1)
+	return fmt.Sprintf("prewarm-%d-%d", now.Unix(), seq)
 }
 
 // Status returns a thread-safe snapshot of the current or most recent trickle job.
@@ -116,13 +125,13 @@ func (m *TrickleManager) Start(req TrickleRequest) (TrickleStatus, error) {
 
 	jobCtx, cancel := context.WithCancel(m.rootCtx)
 	m.cancelJob = cancel
-	now := time.Now().UTC().Unix()
+	now := time.Now().UTC()
 	m.status = TrickleStatus{
-		JobID:     fmt.Sprintf("prewarm-%d", now),
+		JobID:     m.nextJobID(now),
 		State:     "running",
 		Mode:      req.Mode,
 		Provider:  req.Provider,
-		StartedAt: now,
+		StartedAt: now.Unix(),
 	}
 	snap := m.status
 	m.wg.Add(1)
@@ -148,13 +157,13 @@ func (m *TrickleManager) RunSync(ctx context.Context, req TrickleRequest) (Trick
 	}
 	jobCtx, cancel := context.WithCancel(ctx)
 	m.cancelJob = cancel
-	now := time.Now().UTC().Unix()
+	now := time.Now().UTC()
 	m.status = TrickleStatus{
-		JobID:     fmt.Sprintf("prewarm-%d", now),
+		JobID:     m.nextJobID(now),
 		State:     "running",
 		Mode:      req.Mode,
 		Provider:  req.Provider,
-		StartedAt: now,
+		StartedAt: now.Unix(),
 	}
 	m.mu.Unlock()
 
@@ -183,11 +192,16 @@ func (m *TrickleManager) Wait() {
 func (m *TrickleManager) execute(ctx context.Context, req TrickleRequest) {
 	queries, err := m.collectTargets(ctx, req)
 	if err != nil {
+		if ctx.Err() != nil {
+			m.finishWithState("canceled", "")
+			return
+		}
 		m.finishWithState("failed", err.Error())
 		return
 	}
 
 	m.mu.Lock()
+	agg := m.agg
 	m.status.Total = len(queries)
 	m.mu.Unlock()
 
@@ -201,8 +215,8 @@ func (m *TrickleManager) execute(ctx context.Context, req TrickleRequest) {
 			res screenscraper.PrewarmResult
 			err error
 		)
-		if m.agg != nil {
-			res, err = m.agg.PrewarmGameLowPriority(ctx, req.Provider, queries[i], req.MediaTypes)
+		if agg != nil {
+			res, err = agg.PrewarmGameLowPriority(ctx, req.Provider, queries[i], req.MediaTypes)
 		} else {
 			res, err = m.ss.PrewarmGameLowPriority(ctx, queries[i], req.MediaTypes)
 		}
@@ -235,7 +249,7 @@ func (m *TrickleManager) execute(ctx context.Context, req TrickleRequest) {
 				}
 			}
 
-			if errors.Is(err, context.Canceled) {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				m.finishWithState("canceled", "")
 				return
 			}
@@ -325,7 +339,7 @@ func (m *TrickleManager) collectTargets(ctx context.Context, req TrickleRequest)
 		err := WalkDATSource(ctx, req.Path, defaultDATEntryMaxBytes, defaultDATArchiveMaxBytes, true, func(entryName string, r io.Reader) error {
 			stem := strings.TrimSuffix(filepath.Base(entryName), filepath.Ext(entryName))
 			slug := req.SystemSlug
-			if slug != "" {
+			if slug != "" && m.systems != nil {
 				if resolved, ok := m.systems.ResolveSlug(slug); ok {
 					slug = resolved
 				}
@@ -373,21 +387,32 @@ func (m *TrickleManager) collectTargets(ctx context.Context, req TrickleRequest)
 		if err != nil {
 			return nil, err
 		}
+		wantSys := strings.TrimSpace(req.SystemSlug)
+		if wantSys != "" && m.systems != nil {
+			if resolved, ok := m.systems.ResolveSlug(wantSys); ok {
+				wantSys = resolved
+			}
+		}
 		var out []storage.LookupQuery
 		for _, e := range entries {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if !e.IsDir() {
 				continue
 			}
 			rawSys := e.Name()
 			slug := strings.ToLower(rawSys)
-			if resolved, ok := m.systems.ResolveSlug(rawSys); ok {
-				slug = resolved
+			if m.systems != nil {
+				if resolved, ok := m.systems.ResolveSlug(rawSys); ok {
+					slug = resolved
+				}
 			}
-			if req.SystemSlug != "" && !strings.EqualFold(slug, req.SystemSlug) {
+			if wantSys != "" && !strings.EqualFold(slug, wantSys) {
 				continue
 			}
 			sysDir := filepath.Join(req.Path, rawSys)
-			_ = filepath.WalkDir(sysDir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr := filepath.WalkDir(sysDir, func(p string, d fs.DirEntry, walkErr error) error {
 				if walkErr != nil || d.IsDir() {
 					return nil
 				}
@@ -410,7 +435,9 @@ func (m *TrickleManager) collectTargets(ctx context.Context, req TrickleRequest)
 					return fs.SkipAll
 				}
 				return nil
-			})
+			}); walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
+				return nil, walkErr
+			}
 			if req.Limit > 0 && len(out) >= req.Limit {
 				break
 			}
@@ -468,12 +495,17 @@ func (m *TrickleManager) validateTrickleRequest(req *TrickleRequest) error {
 	default:
 		return fmt.Errorf("invalid prewarm provider %q (want screenscraper, hasheous, or igdb)", req.Provider)
 	}
-	if m.agg != nil {
-		if err := m.agg.IsProviderReady(req.Provider); err != nil {
+	m.mu.Lock()
+	agg := m.agg
+	m.mu.Unlock()
+	if agg != nil {
+		if err := agg.IsProviderReady(req.Provider); err != nil {
 			return err
 		}
 	} else if req.Provider != "screenscraper" {
 		return fmt.Errorf("provider %q requires multi-provider aggregator", req.Provider)
+	} else if m.ss == nil {
+		return fmt.Errorf("screenscraper service is not configured")
 	}
 	switch req.Mode {
 	case "missing_db":

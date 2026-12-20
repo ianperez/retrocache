@@ -59,7 +59,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	resp := statsResponse{
 		Version: s.version,
 		Storage: st,
-		Quota:   s.quota.Snapshot(),
+	}
+	if s.quota != nil {
+		resp.Quota = s.quota.Snapshot()
 	}
 	if s.agg != nil {
 		resp.Providers = s.agg.ProviderStats()

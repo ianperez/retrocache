@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sync"
 	"time"
 
@@ -56,6 +57,7 @@ type QuotaGuard struct {
 
 	mu                 sync.Mutex
 	requestsToday      int
+	requestsDay        string // YYYY-MM-DD in Europe/Paris
 	maxRequestsPerDay  int
 	maxThreads         int
 	breakerUntil       time.Time
@@ -96,16 +98,25 @@ func NewQuotaGuard(
 		onThreadChange:  onThreadChange,
 	}
 
+	now := g.nowFunc()
+	curDay := g.parisDay(now)
+	g.requestsDay = curDay
+
 	if store != nil {
 		if st, err := store.GetProviderState(ctx, provider); err == nil && st != nil {
-			g.requestsToday = st.RequestsToday
+			if st.UpdatedAt > 0 && g.parisDay(time.Unix(st.UpdatedAt, 0).UTC()) == curDay {
+				g.requestsToday = st.RequestsToday
+			}
 			g.maxRequestsPerDay = st.MaxRequestsPerDay
 			if st.MaxThreads > 0 {
 				g.maxThreads = min(st.MaxThreads, configMaxThreads)
 			}
 			if st.BreakerUntil > 0 {
-				g.breakerUntil = time.Unix(st.BreakerUntil, 0).UTC()
-				g.breakerReason = st.BreakerReason
+				until := time.Unix(st.BreakerUntil, 0).UTC()
+				if now.Before(until) {
+					g.breakerUntil = until
+					g.breakerReason = st.BreakerReason
+				}
 			}
 		}
 	}
@@ -118,20 +129,18 @@ func (g *QuotaGuard) Allow(prio Priority) error {
 	defer g.mu.Unlock()
 
 	now := g.nowFunc()
+	g.rolloverParisDayLocked(now)
 	if !g.breakerUntil.IsZero() && now.Before(g.breakerUntil) {
 		return &ErrQuotaCircuitOpen{
 			Reason:     g.breakerReason,
 			RetryAfter: g.breakerUntil.Sub(now),
 		}
 	}
-	// Reset expired breaker automatically.
+	// Reset expired breaker automatically (daily request counter is rolled over strictly by Paris calendar day).
 	if !g.breakerUntil.IsZero() && !now.Before(g.breakerUntil) {
 		g.breakerUntil = time.Time{}
 		g.breakerReason = ""
 		g.maintenanceStrikes = 0
-		if g.maxRequestsPerDay > 0 && g.requestsToday >= g.maxRequestsPerDay {
-			g.requestsToday = 0
-		}
 	}
 
 	// Reserve daily quota headroom for live requests when running PriorityLow work.
@@ -153,6 +162,7 @@ func (g *QuotaGuard) Allow(prio Priority) error {
 func (g *QuotaGuard) UpdateFromUserInfo(ctx context.Context, requestsToday, maxRequestsPerDay, maxThreads int, apiAccess string) {
 	g.mu.Lock()
 	now := g.nowFunc()
+	g.rolloverParisDayLocked(now)
 	if requestsToday >= 0 {
 		g.requestsToday = requestsToday
 	}
@@ -191,6 +201,7 @@ func (g *QuotaGuard) UpdateFromUserInfo(ctx context.Context, requestsToday, maxR
 func (g *QuotaGuard) RecordUpstreamStatus(ctx context.Context, statusCode int) {
 	g.mu.Lock()
 	now := g.nowFunc()
+	g.rolloverParisDayLocked(now)
 	changed := false
 
 	switch statusCode {
@@ -226,6 +237,7 @@ func (g *QuotaGuard) Snapshot() QuotaSnapshot {
 	defer g.mu.Unlock()
 
 	now := g.nowFunc()
+	g.rolloverParisDayLocked(now)
 	snap := QuotaSnapshot{
 		Provider:          g.provider,
 		RequestsToday:     g.requestsToday,
@@ -236,7 +248,7 @@ func (g *QuotaGuard) Snapshot() QuotaSnapshot {
 		snap.BreakerOpen = true
 		snap.BreakerReason = g.breakerReason
 		snap.BreakerUntil = g.breakerUntil.Unix()
-		snap.RetryAfterSeconds = int64(g.breakerUntil.Sub(now).Seconds())
+		snap.RetryAfterSeconds = max(1, int64(math.Ceil(g.breakerUntil.Sub(now).Seconds())))
 	}
 	return snap
 }
@@ -265,6 +277,18 @@ func (g *QuotaGuard) tripMaintenanceLocked(now time.Time, reason string) {
 	}
 }
 
+func (g *QuotaGuard) parisDay(now time.Time) string {
+	return now.In(g.parisLoc).Format("2006-01-02")
+}
+
+func (g *QuotaGuard) rolloverParisDayLocked(now time.Time) {
+	curDay := g.parisDay(now)
+	if g.requestsDay != "" && g.requestsDay != curDay {
+		g.requestsToday = 0
+	}
+	g.requestsDay = curDay
+}
+
 func (g *QuotaGuard) nextParisReset(now time.Time) time.Time {
 	inParis := now.In(g.parisLoc)
 	nextDay := time.Date(inParis.Year(), inParis.Month(), inParis.Day()+1, 0, 5, 0, 0, g.parisLoc)
@@ -273,8 +297,10 @@ func (g *QuotaGuard) nextParisReset(now time.Time) time.Time {
 
 func (g *QuotaGuard) stateLocked(now time.Time) storage.ProviderState {
 	var until int64
+	var reason string
 	if !g.breakerUntil.IsZero() && now.Before(g.breakerUntil) {
 		until = g.breakerUntil.Unix()
+		reason = g.breakerReason
 	}
 	return storage.ProviderState{
 		Provider:          g.provider,
@@ -282,7 +308,7 @@ func (g *QuotaGuard) stateLocked(now time.Time) storage.ProviderState {
 		MaxRequestsPerDay: g.maxRequestsPerDay,
 		MaxThreads:        g.maxThreads,
 		BreakerUntil:      until,
-		BreakerReason:     g.breakerReason,
+		BreakerReason:     reason,
 		UpdatedAt:         now.Unix(),
 	}
 }

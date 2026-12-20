@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,17 +28,53 @@ type Store struct {
 	dbPath  string
 }
 
+// SQLiteFileDSN constructs a properly escaped SQLite file: URI DSN from a filesystem path.
+// It handles :memory: (using shared cache so read/write pools share one DB) and pre-formatted
+// file: URIs, and resolves relative paths to absolute paths before percent-encoding ?, #, %, and spaces.
+func SQLiteFileDSN(dbPath, rawQuery string) (string, error) {
+	if dbPath == ":memory:" {
+		if rawQuery == "" {
+			return "file::memory:?cache=shared", nil
+		}
+		return "file::memory:?cache=shared&" + rawQuery, nil
+	}
+	if strings.HasPrefix(dbPath, "file:") {
+		if rawQuery == "" {
+			return dbPath, nil
+		}
+		if strings.Contains(dbPath, "?") {
+			return dbPath + "&" + rawQuery, nil
+		}
+		return dbPath + "?" + rawQuery, nil
+	}
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve sqlite db path %q: %w", dbPath, err)
+	}
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: rawQuery,
+	}
+	return u.String(), nil
+}
+
 // Open initializes SQLite with WAL mode on the single-connection write pool,
 // executes embedded SQL migrations, seeds curated systems, and opens a
 // dedicated query_only read pool for lock-free concurrent reads.
 func Open(ctx context.Context, dbPath string, systems *config.SystemRegistry) (*Store, error) {
-	if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("create db dir %q: %w", dir, err)
+	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("create db dir %q: %w", dir, err)
+			}
 		}
 	}
 
-	writeDSN := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", dbPath)
+	writeDSN, err := SQLiteFileDSN(dbPath, "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	if err != nil {
+		return nil, err
+	}
 	writeDB, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open write sqlite pool: %w", err)
@@ -80,7 +117,11 @@ func Open(ctx context.Context, dbPath string, systems *config.SystemRegistry) (*
 
 	// Open read pool AFTER migrations & WAL activation. Omit journal_mode(WAL) on query_only(1)
 	// connections because WAL is already persisted in the DB header by writeDB.
-	readDSN := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=query_only(1)", dbPath)
+	readDSN, err := SQLiteFileDSN(dbPath, "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=query_only(1)")
+	if err != nil {
+		_ = writeDB.Close()
+		return nil, err
+	}
 	readDB, err := sql.Open("sqlite", readDSN)
 	if err != nil {
 		_ = writeDB.Close()
@@ -218,6 +259,10 @@ func backfillNormalizedTitles(ctx context.Context, db *sql.DB) error {
 			updates = append(updates, fix{id: id, norm: want})
 		}
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
@@ -299,6 +344,10 @@ func backfillReleaseTypes(ctx context.Context, db *sql.DB) error {
 		updates = append(updates, fix{id: id, rt: rt, fsJSON: string(b)})
 	}
 	rowsErr := rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
@@ -375,6 +424,10 @@ func backfillAltTitlesAndDedup(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	rowsErr := rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
@@ -580,7 +633,7 @@ func deduplicateLibretroOrphansByAltTitles(ctx context.Context, db *sql.DB, targ
 	mergedCount := 0
 	for _, p := range plans {
 		if ctx.Err() != nil {
-			return mergedCount, ctx.Err()
+			return 0, ctx.Err()
 		}
 		// Preserve any alt_titles carried by the orphan (e.g. Parent-Clone DAT cloneof names).
 		if len(p.orphanAlts) > 0 {
@@ -600,10 +653,10 @@ func deduplicateLibretroOrphansByAltTitles(ctx context.Context, db *sql.DB, targ
 					fsJSON, _ := json.Marshal(fs)
 					if _, err := tx.ExecContext(ctx, `UPDATE games SET alt_titles_json = ?, alt_titles_text = ?, field_sources_json = ?, updated_at = ? WHERE id = ?`,
 						string(altJSON), altText, string(fsJSON), now, p.targetID); err != nil {
-						return mergedCount, err
+						return 0, err
 					}
 					if err := syncGameAltTitlesTx(ctx, tx, p.targetID, p.sys, mergedAlts); err != nil {
-						return mergedCount, err
+						return 0, err
 					}
 				}
 			}
@@ -615,23 +668,23 @@ func deduplicateLibretroOrphansByAltTitles(ctx context.Context, db *sql.DB, targ
 			SELECT ?, system_slug, crc32, md5, sha1, rom_size, rom_filename, source
 			FROM rom_hashes WHERE game_id = ?
 		`, p.targetID, p.orphanID); err != nil {
-			return mergedCount, err
+			return 0, err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM rom_hashes WHERE game_id = ?`, p.orphanID); err != nil {
-			return mergedCount, err
+			return 0, err
 		}
 
 		// Re-home media_assets and provider_responses BEFORE deleting orphan (ON DELETE SET NULL).
 		if _, err := tx.ExecContext(ctx, `UPDATE media_assets SET game_id = ? WHERE game_id = ?`, p.targetID, p.orphanID); err != nil {
-			return mergedCount, err
+			return 0, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE provider_responses SET game_id = ? WHERE game_id = ?`, p.targetID, p.orphanID); err != nil {
-			return mergedCount, err
+			return 0, err
 		}
 
 		// Delete duplicate orphan (cascades game_alt_titles and updates games_fts via trigger).
 		if _, err := tx.ExecContext(ctx, `DELETE FROM games WHERE id = ?`, p.orphanID); err != nil {
-			return mergedCount, err
+			return 0, err
 		}
 		mergedCount++
 	}

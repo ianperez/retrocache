@@ -176,7 +176,7 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 		if raw, err := s.store.GetRawResponse(r.Context(), cacheKey); err == nil && raw != nil {
 			if raw.StatusCode == http.StatusNotFound {
 				if !raw.IsExpired(now) {
-					s.flusher.TouchResponse(raw.CacheKey, now)
+					s.touchResponse(raw.CacheKey, now)
 					writeDiagnosticHeaders(w, "NEGATIVE-HIT", refreshCooldownHit)
 					writeRaw(w, raw.StatusCode, raw.ContentType, raw.Body)
 					return
@@ -184,7 +184,7 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 			} else if raw.StatusCode == http.StatusOK {
 				fresh := storage.IsFresh(raw.GameSystemSlug, raw.GameReleaseDate, raw.FetchedAt, now, s.cfg)
 				if fresh || s.cfg.Freshness.StaleWhileRevalidate {
-					s.flusher.TouchResponse(raw.CacheKey, now)
+					s.touchResponse(raw.CacheKey, now)
 					if !fresh && s.cfg.Freshness.StaleWhileRevalidate {
 						s.enqueueJeuInfosSWR(cacheKey, q, format)
 					}
@@ -206,7 +206,7 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 				// Try exact output format first.
 				if aliasRaw, err := s.store.FindRawByGameID(r.Context(), "screenscraper", "jeuInfos", ssIDStr, format); err == nil && aliasRaw != nil {
 					if storage.IsFresh(game.SystemSlug, game.ReleaseDate, aliasRaw.FetchedAt, now, s.cfg) || s.cfg.Freshness.StaleWhileRevalidate {
-						s.flusher.TouchResponse(aliasRaw.CacheKey, now)
+						s.touchResponse(aliasRaw.CacheKey, now)
 						if !storage.IsFresh(game.SystemSlug, game.ReleaseDate, aliasRaw.FetchedAt, now, s.cfg) {
 							s.enqueueJeuInfosSWR(cacheKey, q, format)
 						}
@@ -218,9 +218,13 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 				}
 				// Cross-format hit: convert directly from cached raw JSON<->XML preserving all medias URLs!
 				if otherRaw, err := s.store.FindRawByGameIDAnyFormat(r.Context(), "screenscraper", "jeuInfos", ssIDStr); err == nil && otherRaw != nil {
-					if storage.IsFresh(game.SystemSlug, game.ReleaseDate, otherRaw.FetchedAt, now, s.cfg) || s.cfg.Freshness.StaleWhileRevalidate {
+					otherFresh := storage.IsFresh(game.SystemSlug, game.ReleaseDate, otherRaw.FetchedAt, now, s.cfg)
+					if otherFresh || s.cfg.Freshness.StaleWhileRevalidate {
 						if converted, ct, convErr := ConvertFormat(otherRaw.Body, otherRaw.OutputFormat, format); convErr == nil {
-							s.flusher.TouchResponse(otherRaw.CacheKey, now)
+							s.touchResponse(otherRaw.CacheKey, now)
+							if !otherFresh && s.cfg.Freshness.StaleWhileRevalidate {
+								s.enqueueJeuInfosSWR(cacheKey, q, format)
+							}
 							body := RewriteMediaURLsForRequest(converted, format, publicBase, mitmMode, mitmHost, interceptDomains)
 							writeDiagnosticHeaders(w, "HIT-ALIAS", refreshCooldownHit)
 							writeRaw(w, http.StatusOK, ct, body)
@@ -265,6 +269,7 @@ func (s *Service) handleJeuInfos(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if qErr, ok := upstream.IsQuotaCircuitOpen(err); ok {
+			w.Header().Set("X-RetroCache-Error", "quota_exceeded")
 			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(qErr.RetryAfter.Seconds()))))
 			http.Error(w, qErr.Error(), http.StatusServiceUnavailable)
 			return
@@ -379,8 +384,10 @@ func (s *Service) fetchAndCacheJeuInfos(
 			if upsertIn.SystemSlug == "" && incoming.Get("systemeid") != "" {
 				if ssSysID, err := strconv.Atoi(incoming.Get("systemeid")); err == nil && ssSysID > 0 {
 					upsertIn.ScreenScraperSysID = ssSysID
-					if slug, ok := s.systems.ResolveScreenScraperID(ssSysID); ok {
-						upsertIn.SystemSlug = slug
+					if s.systems != nil {
+						if slug, ok := s.systems.ResolveScreenScraperID(ssSysID); ok {
+							upsertIn.SystemSlug = slug
+						}
 					}
 				}
 			}
@@ -440,7 +447,7 @@ func (s *Service) handleSSUserInfos(w http.ResponseWriter, r *http.Request) {
 
 	if !isRefreshRequested(r) {
 		if raw, err := s.store.GetRawResponse(r.Context(), cacheKey); err == nil && raw != nil && !raw.IsExpired(now) {
-			s.flusher.TouchResponse(raw.CacheKey, now)
+			s.touchResponse(raw.CacheKey, now)
 			body := RewriteMaxThreads(raw.Body, format, s.cfg.ScreenScraper.AdvertiseMaxThreads)
 			writeDiagnosticHeaders(w, "HIT", false)
 			writeRaw(w, http.StatusOK, raw.ContentType, body)
@@ -493,6 +500,7 @@ func (s *Service) handleSSUserInfos(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if qErr, ok := upstream.IsQuotaCircuitOpen(err); ok {
+			w.Header().Set("X-RetroCache-Error", "quota_exceeded")
 			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(qErr.RetryAfter.Seconds()))))
 			http.Error(w, qErr.Error(), http.StatusServiceUnavailable)
 			return
@@ -534,7 +542,7 @@ func (s *Service) handleSimpleCachedEndpoint(
 
 	if !isRefreshRequested(r) {
 		if raw, err := s.store.GetRawResponse(r.Context(), cacheKey); err == nil && raw != nil && !raw.IsExpired(now) {
-			s.flusher.TouchResponse(raw.CacheKey, now)
+			s.touchResponse(raw.CacheKey, now)
 			body := raw.Body
 			if rewriteURLs && raw.StatusCode == http.StatusOK {
 				body = RewriteMediaURLsForRequest(body, format, publicBase, mitmMode, mitmHost, interceptDomains)
@@ -589,6 +597,7 @@ func (s *Service) handleSimpleCachedEndpoint(
 	})
 	if err != nil {
 		if qErr, ok := upstream.IsQuotaCircuitOpen(err); ok {
+			w.Header().Set("X-RetroCache-Error", "quota_exceeded")
 			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(qErr.RetryAfter.Seconds()))))
 			http.Error(w, qErr.Error(), http.StatusServiceUnavailable)
 			return
@@ -641,7 +650,9 @@ func (s *Service) handleMediaEndpoint(w http.ResponseWriter, r *http.Request, en
 				http.NotFound(w, r)
 				return
 			}
-			s.serveBlobResponse(w, r, asset, "HIT", q.Get("crc"), q.Get("md5"), q.Get("sha1"))
+			if !s.serveBlobResponse(w, r, asset, "HIT", q.Get("crc"), q.Get("md5"), q.Get("sha1")) {
+				http.NotFound(w, r)
+			}
 			return
 		}
 	}
@@ -808,6 +819,7 @@ func (s *Service) serveCachedMedia(w http.ResponseWriter, r *http.Request, req m
 			return
 		}
 		if qErr, ok := upstream.IsQuotaCircuitOpen(err); ok {
+			w.Header().Set("X-RetroCache-Error", "quota_exceeded")
 			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(qErr.RetryAfter.Seconds()))))
 			http.Error(w, qErr.Error(), http.StatusServiceUnavailable)
 			return
@@ -832,7 +844,9 @@ func (s *Service) serveCachedMedia(w http.ResponseWriter, r *http.Request, req m
 		return
 	}
 
-	s.serveBlobResponse(w, r, asset, "MISS", req.ClientCRC, req.ClientMD5, req.ClientSHA1)
+	if !s.serveBlobResponse(w, r, asset, "MISS", req.ClientCRC, req.ClientMD5, req.ClientSHA1) {
+		http.Error(w, "cached media blob unavailable", http.StatusBadGateway)
+	}
 }
 
 type mediaUpstreamError struct {
@@ -855,7 +869,7 @@ func (s *Service) serveBlobResponse(
 
 	// Answer ScreenScraper hash short-circuit checks locally in O(1).
 	if crc := storage.NormalizeCRC32(clientCRC); crc != "" && crc == blob.CRC32 {
-		s.flusher.TouchBlob(blob.SHA256, s.nowFunc())
+		s.touchBlob(blob.SHA256, s.nowFunc())
 		w.Header().Set("X-RetroCache", cacheStatus)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -863,7 +877,7 @@ func (s *Service) serveBlobResponse(
 		return true
 	}
 	if m5 := storage.NormalizeHexLower(clientMD5); m5 != "" && m5 == blob.MD5 {
-		s.flusher.TouchBlob(blob.SHA256, s.nowFunc())
+		s.touchBlob(blob.SHA256, s.nowFunc())
 		w.Header().Set("X-RetroCache", cacheStatus)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -871,7 +885,7 @@ func (s *Service) serveBlobResponse(
 		return true
 	}
 	if s1 := storage.NormalizeHexLower(clientSHA1); s1 != "" && s1 == blob.SHA1 {
-		s.flusher.TouchBlob(blob.SHA256, s.nowFunc())
+		s.touchBlob(blob.SHA256, s.nowFunc())
 		w.Header().Set("X-RetroCache", cacheStatus)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -889,7 +903,7 @@ func (s *Service) serveBlobResponse(
 	}
 	defer f.Close()
 
-	s.flusher.TouchBlob(blob.SHA256, s.nowFunc())
+	s.touchBlob(blob.SHA256, s.nowFunc())
 	w.Header().Set("X-RetroCache", cacheStatus)
 	w.Header().Set("Content-Type", blob.ContentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -904,12 +918,14 @@ func (s *Service) serveBlobResponse(
 }
 
 func (s *Service) streamMediaPassthrough(w http.ResponseWriter, r *http.Request, targetURL string) {
-	if err := s.quota.Allow(upstream.PriorityHigh); err != nil {
-		if qErr, ok := upstream.IsQuotaCircuitOpen(err); ok {
-			w.Header().Set("X-RetroCache-Error", "quota_exceeded")
-			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(qErr.RetryAfter.Seconds()))))
-			http.Error(w, qErr.Error(), http.StatusServiceUnavailable)
-			return
+	if s.quota != nil {
+		if err := s.quota.Allow(upstream.PriorityHigh); err != nil {
+			if qErr, ok := upstream.IsQuotaCircuitOpen(err); ok {
+				w.Header().Set("X-RetroCache-Error", "quota_exceeded")
+				w.Header().Set("Retry-After", strconv.Itoa(max(1, int(qErr.RetryAfter.Seconds()))))
+				http.Error(w, qErr.Error(), http.StatusServiceUnavailable)
+				return
+			}
 		}
 	}
 	resp, err := s.client.OpenMediaStream(r.Context(), targetURL)
@@ -949,7 +965,7 @@ func (s *Service) LookupGameV1WithMatch(
 	forceRefresh bool,
 ) (*storage.Game, string, string, error) {
 	now := s.nowFunc()
-	if q.SystemSlug != "" {
+	if q.SystemSlug != "" && s.systems != nil {
 		if resolved, ok := s.systems.ResolveSlug(q.SystemSlug); ok {
 			q.SystemSlug = resolved
 		}
@@ -957,7 +973,14 @@ func (s *Service) LookupGameV1WithMatch(
 
 	var cacheKey string
 	if forceRefresh {
-		cacheKey = sha256Hex(fmt.Sprintf("v1|%s|%s|%s|%s|%s", q.SystemSlug, q.SHA1, q.MD5, q.CRC32, q.RomFilename))
+		cacheKey = sha256Hex(fmt.Sprintf("v1|%s|%s|%s|%s|%s|%d",
+			strings.ToLower(strings.TrimSpace(q.SystemSlug)),
+			storage.NormalizeHexLower(q.SHA1),
+			storage.NormalizeHexLower(q.MD5),
+			storage.NormalizeCRC32(q.CRC32),
+			storage.NormalizeFilename(q.RomFilename),
+			q.ScreenScraperID,
+		))
 		if !s.allowRefresh(cacheKey, now) {
 			forceRefresh = false
 		}
@@ -1202,7 +1225,13 @@ func (s *Service) FetchGameMedia(
 			return nil, fmt.Errorf("screenscraper media returned HTTP %d", resp.StatusCode)
 		}
 
-		asset, commitErr := s.cas.CommitMediaFromReader(workCtx, resp.Body, resp.Header.Get("Content-Type"), pol.MaxFileBytes, cat, storage.MetaCommitInfo{
+		actualCat := storage.ClassifyMediaCategory(endpointName, ssMediaType, resp.Header.Get("Content-Type"), cat)
+		actualPol := s.cfg.MediaPolicy(actualCat)
+		if !actualPol.Enabled {
+			return (*storage.MediaAsset)(nil), nil
+		}
+
+		asset, commitErr := s.cas.CommitMediaFromReader(workCtx, resp.Body, resp.Header.Get("Content-Type"), actualPol.MaxFileBytes, actualCat, storage.MetaCommitInfo{
 			CacheKey:       cacheKey,
 			GameID:         &gid,
 			Provider:       "screenscraper",
@@ -1329,7 +1358,7 @@ func (s *Service) PrewarmGameLowPriority(
 	mediaTypes []string,
 ) (PrewarmResult, error) {
 	var res PrewarmResult
-	if q.SystemSlug != "" {
+	if q.SystemSlug != "" && s.systems != nil {
 		if resolved, ok := s.systems.ResolveSlug(q.SystemSlug); ok {
 			q.SystemSlug = resolved
 		}
@@ -1420,8 +1449,10 @@ func (s *Service) PrewarmGameLowPriority(
 			"screenscraper", endpointName, inQ.Get("systemeid"), jeuidStr,
 			strings.ToLower(ssMT), strings.ToLower(chosenRegion), "", "", "",
 		}, "|"))
-		if neg, err := s.cas.LookupMediaAsset(ctx, cacheKey); err == nil && neg != nil && !neg.IsExpired(now) {
-			continue
+		if neg, err := s.cas.LookupMediaAsset(ctx, cacheKey); err == nil && neg != nil {
+			if (neg.StatusCode == http.StatusNotFound && !neg.IsExpired(now)) || (neg.StatusCode == http.StatusOK && neg.Blob != nil) {
+				continue
+			}
 		}
 
 		cat := storage.ClassifyMediaCategory(endpointName, ssMT, "", "image")
@@ -1565,8 +1596,12 @@ func (s *Service) buildLookupFromQuery(q url.Values) storage.LookupQuery {
 		lq.RomSize = sz
 	}
 	if ssSysID, err := strconv.Atoi(q.Get("systemeid")); err == nil && ssSysID > 0 {
-		if slug, ok := s.systems.ResolveScreenScraperID(ssSysID); ok {
-			lq.SystemSlug = slug
+		if s.systems != nil {
+			if slug, ok := s.systems.ResolveScreenScraperID(ssSysID); ok {
+				lq.SystemSlug = slug
+			} else {
+				lq.SystemSlug = fmt.Sprintf("ss-%d", ssSysID)
+			}
 		} else {
 			lq.SystemSlug = fmt.Sprintf("ss-%d", ssSysID)
 		}
@@ -1606,8 +1641,20 @@ func (s *Service) recordQuotaFromEnvelope(ctx context.Context, env *APIEnvelope)
 	if env.Response.Serveurs != nil {
 		apiAccess = strings.TrimSpace(string(env.Response.Serveurs.APIAcces))
 	}
-	if reqToday >= 0 || maxDay > 0 || maxThreads > 0 || apiAccess != "" {
+	if s.quota != nil && (reqToday >= 0 || maxDay > 0 || maxThreads > 0 || apiAccess != "") {
 		s.quota.UpdateFromUserInfo(ctx, reqToday, maxDay, maxThreads, apiAccess)
+	}
+}
+
+func (s *Service) touchResponse(cacheKey string, now time.Time) {
+	if s.flusher != nil {
+		s.flusher.TouchResponse(cacheKey, now)
+	}
+}
+
+func (s *Service) touchBlob(sha256Hex string, now time.Time) {
+	if s.flusher != nil {
+		s.flusher.TouchBlob(sha256Hex, now)
 	}
 }
 
@@ -1647,25 +1694,42 @@ func normalizeOutputFormat(raw string) (string, bool) {
 	}
 }
 
+var normalizedCacheSkipKeys = map[string]bool{
+	"devid": true, "devpassword": true, "devdebugpassword": true, "softname": true,
+	"ssid": true, "sspassword": true, "output": true, "refresh": true,
+	"forceupdate": true, "forcelevel": true, "forceip": true,
+	"forcerequestok": true, "forcerequestko": true, "forcerequestmin": true,
+}
+
 func buildNormalizedCacheKey(provider, endpoint string, q url.Values, format string) string {
-	skip := map[string]bool{
-		"devid": true, "devpassword": true, "devdebugpassword": true, "softname": true,
-		"ssid": true, "sspassword": true, "output": true, "refresh": true,
-		"forceupdate": true, "forcelevel": true, "forceip": true,
-		"forcerequestok": true, "forcerequestko": true, "forcerequestmin": true,
+	type kv struct {
+		k string
+		v string
 	}
-	keys := make([]string, 0, len(q))
+	pairs := make([]kv, 0, len(q))
 	for k := range q {
 		lk := strings.ToLower(k)
-		if skip[lk] {
+		if normalizedCacheSkipKeys[lk] {
 			continue
 		}
-		if strings.TrimSpace(q.Get(k)) == "" {
+		v := strings.TrimSpace(q.Get(k))
+		if v == "" {
 			continue
 		}
-		keys = append(keys, k)
+		switch lk {
+		case "crc":
+			v = storage.NormalizeCRC32(v)
+		case "md5", "sha1":
+			v = storage.NormalizeHexLower(v)
+		}
+		pairs = append(pairs, kv{k: lk, v: v})
 	}
-	sort.Strings(keys)
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].k != pairs[j].k {
+			return pairs[i].k < pairs[j].k
+		}
+		return pairs[i].v < pairs[j].v
+	})
 
 	var b strings.Builder
 	b.WriteString(provider)
@@ -1673,19 +1737,14 @@ func buildNormalizedCacheKey(provider, endpoint string, q url.Values, format str
 	b.WriteString(endpoint)
 	b.WriteByte('|')
 	b.WriteString(format)
-	for _, k := range keys {
-		lk := strings.ToLower(k)
-		v := strings.TrimSpace(q.Get(k))
-		switch lk {
-		case "crc":
-			v = storage.NormalizeCRC32(v)
-		case "md5", "sha1":
-			v = storage.NormalizeHexLower(v)
+	for i, p := range pairs {
+		if i > 0 && pairs[i-1].k == p.k {
+			continue
 		}
 		b.WriteByte('|')
-		b.WriteString(lk)
+		b.WriteString(p.k)
 		b.WriteByte('=')
-		b.WriteString(v)
+		b.WriteString(p.v)
 	}
 	return sha256Hex(b.String())
 }

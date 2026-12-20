@@ -128,9 +128,15 @@ func (c *MediaCAS) BlobPath(sha256Hex string) (string, error) {
 // StartupCleanup removes leftover tmp/ files and orphan blobs on disk absent from media_blobs.
 func (c *MediaCAS) StartupCleanup(ctx context.Context) error {
 	entries, err := os.ReadDir(c.tmpDir)
-	if err == nil {
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read media tmp dir %q: %w", c.tmpDir, err)
+		}
+	} else {
 		for _, e := range entries {
-			_ = os.RemoveAll(filepath.Join(c.tmpDir, e.Name()))
+			if err := os.RemoveAll(filepath.Join(c.tmpDir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				c.logger.Warn("failed to remove leftover media temp entry", "name", e.Name(), "error", err)
+			}
 		}
 	}
 	return c.GCOrphanBlobs(ctx)
@@ -145,11 +151,19 @@ func (c *MediaCAS) GCOrphanBlobs(ctx context.Context) error {
 	}
 	for rows.Next() {
 		var sha string
-		if err := rows.Scan(&sha); err == nil {
-			known[sha] = struct{}{}
+		if err := rows.Scan(&sha); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan media_blobs sha256: %w", err)
 		}
+		known[sha] = struct{}{}
 	}
-	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate media_blobs sha256: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close media_blobs rows: %w", err)
+	}
 
 	return filepath.WalkDir(c.blobsDir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() {
@@ -522,9 +536,16 @@ func (c *MediaCAS) OpenBlob(ctx context.Context, sha256Hex string) (*os.File, er
 		return f, nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		// Self-heal stale row under write lock.
+		// Re-check under bucket write lock to avoid TOCTOU deleting a concurrently committed blob.
 		lock.Lock()
-		_, _ = c.store.writeDB.ExecContext(ctx, `DELETE FROM media_blobs WHERE sha256 = ?`, sha256Hex)
+		if f2, err2 := os.Open(path); err2 == nil {
+			lock.Unlock()
+			return f2, nil
+		} else if errors.Is(err2, os.ErrNotExist) {
+			if _, derr := c.store.writeDB.ExecContext(ctx, `DELETE FROM media_blobs WHERE sha256 = ?`, sha256Hex); derr != nil {
+				c.logger.Warn("failed to self-heal missing media_blobs row", "sha256", sha256Hex, "error", derr)
+			}
+		}
 		lock.Unlock()
 		return nil, ErrBlobMissing
 	}
@@ -583,7 +604,13 @@ func (c *MediaCAS) SweepLRU(ctx context.Context, flusher *HitFlusher, policies m
 			victims = append(victims, v)
 			planned += v.size
 		}
-		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return evicted, err
+		}
+		if err := rows.Close(); err != nil {
+			return evicted, err
+		}
 
 		for _, v := range victims {
 			if ctx.Err() != nil {
@@ -598,11 +625,20 @@ func (c *MediaCAS) SweepLRU(ctx context.Context, flusher *HitFlusher, policies m
 			res, err := c.store.writeDB.ExecContext(ctx, `
 				DELETE FROM media_blobs WHERE sha256 = ? AND last_accessed_at <= ?
 			`, v.sha, v.accessed)
-			if err == nil {
-				if n, _ := res.RowsAffected(); n == 1 {
-					_ = os.Remove(path)
-					evicted++
+			if err != nil {
+				lock.Unlock()
+				return evicted, fmt.Errorf("evict media_blob %s: %w", v.sha, err)
+			}
+			n, raErr := res.RowsAffected()
+			if raErr != nil {
+				lock.Unlock()
+				return evicted, fmt.Errorf("rows affected evicting media_blob %s: %w", v.sha, raErr)
+			}
+			if n == 1 {
+				if remErr := os.Remove(path); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+					c.logger.Warn("failed to unlink evicted media blob", "sha256", v.sha, "error", remErr)
 				}
+				evicted++
 			}
 			lock.Unlock()
 		}

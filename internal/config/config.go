@@ -284,7 +284,9 @@ func Load(path string) (*Config, error) {
 		}
 	}
 
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		return nil, err
+	}
 	normalize(cfg)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -292,7 +294,13 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-func applyEnvOverrides(cfg *Config) {
+func applyEnvOverrides(cfg *Config) error {
+	var firstErr error
+	recordErr := func(err error) {
+		if firstErr == nil && err != nil {
+			firstErr = err
+		}
+	}
 	setStr := func(env string, dst *string) {
 		if v, ok := os.LookupEnv(env); ok {
 			*dst = v
@@ -304,24 +312,33 @@ func applyEnvOverrides(cfg *Config) {
 		}
 	}
 	setInt := func(env string, dst *int) {
-		if v, ok := os.LookupEnv(env); ok {
-			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-				*dst = n
+		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				recordErr(fmt.Errorf("invalid integer for %s=%q: %w", env, v, err))
+				return
 			}
+			*dst = n
 		}
 	}
 	setBool := func(env string, dst *bool) {
 		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
-			if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-				*dst = b
+			b, err := strconv.ParseBool(strings.TrimSpace(v))
+			if err != nil {
+				recordErr(fmt.Errorf("invalid boolean for %s=%q: %w", env, v, err))
+				return
 			}
+			*dst = b
 		}
 	}
 	setBoolPtr := func(env string, dst **bool) {
 		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
-			if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
-				*dst = &b
+			b, err := strconv.ParseBool(strings.TrimSpace(v))
+			if err != nil {
+				recordErr(fmt.Errorf("invalid boolean for %s=%q: %w", env, v, err))
+				return
 			}
+			*dst = &b
 		}
 	}
 	setCSV := func(env string, dst *[]string) {
@@ -395,6 +412,7 @@ func applyEnvOverrides(cfg *Config) {
 	setBool("RETROCACHE_MITM_ALLOW_PASSTHROUGH", &cfg.MITM.AllowPassthrough)
 	setStr("RETROCACHE_MITM_UPSTREAM_DNS", &cfg.MITM.UpstreamDNS)
 	setCSV("RETROCACHE_MITM_INTERCEPT_DOMAINS", &cfg.MITM.InterceptDomains)
+	return firstErr
 }
 
 func normalizeListenerAddr(addr string) string {
@@ -490,6 +508,9 @@ func normalize(cfg *Config) {
 func (c *Config) Validate() error {
 	if c.Server.ListenAddr == "" {
 		return fmt.Errorf("server.listen_addr must not be empty")
+	}
+	if _, _, err := parseListenAddr(c.Server.ListenAddr); err != nil {
+		return fmt.Errorf("invalid server.listen_addr %q: %w", c.Server.ListenAddr, err)
 	}
 	if c.Storage.DBPath == "" {
 		return fmt.Errorf("storage.db_path must not be empty")
@@ -639,13 +660,17 @@ func validateUpstreamDNS(raw string) error {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return nil
 	}
-	if !isValidInterceptDomain(strings.TrimSuffix(strings.ToLower(host), ".")) {
+	if !isValidHostname(strings.TrimSuffix(strings.ToLower(host), "."), 1) {
 		return fmt.Errorf("invalid DNS host %q", host)
 	}
 	return nil
 }
 
 func isValidInterceptDomain(d string) bool {
+	return isValidHostname(d, 2)
+}
+
+func isValidHostname(d string, minLabels int) bool {
 	if d == "" || len(d) > 253 {
 		return false
 	}
@@ -656,7 +681,7 @@ func isValidInterceptDomain(d string) bool {
 		return false
 	}
 	labels := strings.Split(d, ".")
-	if len(labels) < 2 {
+	if len(labels) < minLabels {
 		return false
 	}
 	for _, lbl := range labels {

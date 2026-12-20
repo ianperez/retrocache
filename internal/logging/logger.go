@@ -10,9 +10,9 @@ import (
 )
 
 var (
-	sensitiveQueryParamRe = regexp.MustCompile(`(?i)((?:[?&]|^|\s)(?:devid|devpassword|devdebugpassword|ssid|sspassword|api_key|apikey|client_secret|access_token|token|password)=)([^&\s"']+)`)
+	sensitiveQueryParamRe = regexp.MustCompile(`(?i)((?:[?&]|^|\s)(?:devid|devpassword|devdebugpassword|ssid|sspassword|api_key|apikey|client_secret|access_token|token|password|secret|authorization)=)([^&\s"']+)`)
 	bearerTokenRe         = regexp.MustCompile(`(?i)(\bBearer\s+)([A-Za-z0-9._~+/=-]+)`)
-	jsonSecretFieldRe     = regexp.MustCompile(`(?i)("(?:access_token|client_secret|devpassword|devdebugpassword|sspassword|api_key|apikey|password)"\s*:\s*")([^"]+)(")`)
+	jsonSecretFieldRe     = regexp.MustCompile(`(?i)("(?:devid|ssid|access_token|token|client_secret|devpassword|devdebugpassword|sspassword|api_key|apikey|password|secret|authorization)"\s*:\s*")([^"]+)(")`)
 )
 
 // New creates a structured slog.Logger configured for text (dev) or JSON (prod) output
@@ -31,6 +31,11 @@ func New(format, level string, out io.Writer) *slog.Logger {
 			}
 			if a.Value.Kind() == slog.KindString {
 				return slog.String(a.Key, RedactString(a.Value.String()))
+			}
+			if a.Value.Kind() == slog.KindAny {
+				if err, ok := a.Value.Any().(error); ok && err != nil {
+					return slog.String(a.Key, RedactString(err.Error()))
+				}
 			}
 			return a
 		},
@@ -77,18 +82,31 @@ func RedactString(s string) string {
 	return out
 }
 
-// RedactURL returns a safe-to-log representation of a URL with sensitive query values masked case-insensitively.
+// RedactURL returns a safe-to-log representation of a URL with userinfo, sensitive query values,
+// and sensitive fragment values masked case-insensitively.
 func RedactURL(raw string) string {
+	if !strings.ContainsAny(raw, "?@#") {
+		return raw
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return RedactString(raw)
 	}
-	q := u.Query()
-	for k := range q {
-		if isSensitiveKey(strings.ToLower(k)) {
-			q.Set(k, "REDACTED")
-		}
+	if u.User != nil {
+		u.User = url.User("REDACTED")
 	}
-	u.RawQuery = q.Encode()
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			if isSensitiveKey(strings.ToLower(k)) {
+				q.Set(k, "REDACTED")
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	if u.Fragment != "" {
+		u.Fragment = RedactString(u.Fragment)
+		u.RawFragment = ""
+	}
 	return u.String()
 }

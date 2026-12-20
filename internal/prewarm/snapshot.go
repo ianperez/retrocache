@@ -187,6 +187,12 @@ func ExportSnapshot(
 	if err != nil {
 		return nil, err
 	}
+	zwClosed := false
+	defer func() {
+		if !zwClosed {
+			_ = zw.Close()
+		}
+	}()
 	tw := tar.NewWriter(zw)
 
 	// 1. manifest.json
@@ -241,6 +247,7 @@ func ExportSnapshot(
 	if err := tw.Close(); err != nil {
 		return nil, err
 	}
+	zwClosed = true
 	if err := zw.Close(); err != nil {
 		return nil, err
 	}
@@ -255,7 +262,10 @@ func ExportSnapshot(
 }
 
 func scrubExportDB(ctx context.Context, dbPath string, opts SnapshotExportOptions) ([]string, SnapshotCounts, []string, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", dbPath)
+	dsn, err := storage.SQLiteFileDSN(dbPath, "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, SnapshotCounts{}, nil, err
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, SnapshotCounts{}, nil, err
@@ -315,13 +325,21 @@ func scrubExportDB(ctx context.Context, dbPath string, opts SnapshotExportOption
 		var toDelete []string
 		for rows.Next() {
 			var ck, mt string
-			if err := rows.Scan(&ck, &mt); err == nil {
-				if !allowedMT[strings.ToLower(mt)] {
-					toDelete = append(toDelete, ck)
-				}
+			if err := rows.Scan(&ck, &mt); err != nil {
+				_ = rows.Close()
+				return nil, SnapshotCounts{}, nil, err
+			}
+			if !allowedMT[strings.ToLower(mt)] {
+				toDelete = append(toDelete, ck)
 			}
 		}
-		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, SnapshotCounts{}, nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, SnapshotCounts{}, nil, err
+		}
 		for _, ck := range toDelete {
 			_, _ = db.ExecContext(ctx, `DELETE FROM media_assets WHERE cache_key = ?`, ck)
 		}
@@ -369,11 +387,19 @@ func scrubExportDB(ctx context.Context, dbPath string, opts SnapshotExportOption
 		}
 		for rows.Next() {
 			var sha string
-			if err := rows.Scan(&sha); err == nil {
-				blobs = append(blobs, sha)
+			if err := rows.Scan(&sha); err != nil {
+				_ = rows.Close()
+				return nil, counts, restrictedPresent, err
 			}
+			blobs = append(blobs, sha)
 		}
-		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, counts, restrictedPresent, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, counts, restrictedPresent, err
+		}
 	}
 
 	return blobs, counts, restrictedPresent, nil
@@ -439,7 +465,13 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 		}
 		affected = append(affected, r)
 	}
-	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
 
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -650,11 +682,21 @@ func filterExportBySources(ctx context.Context, db *sql.DB, allowed map[string]b
 		var disallow []string
 		for rows.Next() {
 			var v string
-			if err := rows.Scan(&v); err == nil && !allowed[strings.ToLower(v)] {
+			if err := rows.Scan(&v); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if !allowed[strings.ToLower(v)] {
 				disallow = append(disallow, v)
 			}
 		}
-		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
 		for _, v := range disallow {
 			if _, err := db.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE %s = ?`, table, col), v); err != nil {
 				return err
@@ -808,7 +850,10 @@ func mergeSnapshotDB(
 	res *SnapshotImportResult,
 	logger *slog.Logger,
 ) error {
-	dsn := fmt.Sprintf("file:%s?_pragma=query_only(1)&_pragma=busy_timeout(5000)", stagedDBPath)
+	dsn, err := storage.SQLiteFileDSN(stagedDBPath, "_pragma=query_only(1)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return err
+	}
 	srcDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return err
@@ -824,9 +869,15 @@ func mergeSnapshotDB(
 	if err == nil {
 		for bRows.Next() {
 			var b storage.MediaBlob
-			if err := bRows.Scan(&b.SHA256, &b.CRC32, &b.MD5, &b.SHA1, &b.MediaCategory, &b.ContentType, &b.SizeBytes, &b.CreatedAt, &b.LastAccessedAt, &b.AccessCount); err == nil {
-				blobMeta[b.SHA256] = b
+			if err := bRows.Scan(&b.SHA256, &b.CRC32, &b.MD5, &b.SHA1, &b.MediaCategory, &b.ContentType, &b.SizeBytes, &b.CreatedAt, &b.LastAccessedAt, &b.AccessCount); err != nil {
+				_ = bRows.Close()
+				return err
 			}
+			blobMeta[b.SHA256] = b
+		}
+		if err := bRows.Err(); err != nil {
+			_ = bRows.Close()
+			return err
 		}
 		_ = bRows.Close()
 	}
@@ -869,6 +920,10 @@ func mergeSnapshotDB(
 		}
 		hashesByGame[gid] = append(hashesByGame[gid], h)
 	}
+	if err := hRows.Err(); err != nil {
+		_ = hRows.Close()
+		return err
+	}
 	_ = hRows.Close()
 
 	// 3. Merge games via deterministic UpsertGame (preserving per-field provenance and provider_fetched_at).
@@ -884,6 +939,10 @@ func mergeSnapshotDB(
 			if scanErr := colRows.Scan(&cid, &colName, &colType, &notNull, &dflt, &pk); scanErr == nil && strings.EqualFold(colName, "release_type") {
 				hasReleaseTypeCol = true
 			}
+		}
+		if err := colRows.Err(); err != nil {
+			_ = colRows.Close()
+			return err
 		}
 		_ = colRows.Close()
 	}
@@ -963,14 +1022,22 @@ func mergeSnapshotDB(
 		}
 		in.RomHashes = hashesByGame[oldID]
 
-		newID, err := store.UpsertGame(ctx, in)
+		newID, created, err := store.UpsertGameWithStatus(ctx, in)
 		if err != nil {
 			_ = gRows.Close()
 			return fmt.Errorf("merge snapshot game %q: %w", in.CanonicalTitle, err)
 		}
 		oldToNewGameID[oldID] = newID
-		res.GamesCreated++
+		if created {
+			res.GamesCreated++
+		} else {
+			res.GamesMerged++
+		}
 		res.HashesAdded += len(in.RomHashes)
+	}
+	if err := gRows.Err(); err != nil {
+		_ = gRows.Close()
+		return err
 	}
 	_ = gRows.Close()
 
@@ -1007,6 +1074,10 @@ func mergeSnapshotDB(
 					res.AssetsLinked++
 				}
 			}
+			if err := aRows.Err(); err != nil {
+				_ = aRows.Close()
+				return err
+			}
 			_ = aRows.Close()
 		}
 	}
@@ -1017,7 +1088,11 @@ func mergeSnapshotDB(
 		FROM provider_responses
 	`)
 	if err == nil {
-		dec, _ := zstd.NewReader(nil)
+		dec, derr := zstd.NewReader(nil)
+		if derr != nil {
+			_ = rRows.Close()
+			return fmt.Errorf("init zstd decoder: %w", derr)
+		}
 		defer dec.Close()
 		for rRows.Next() {
 			var (
@@ -1048,6 +1123,10 @@ func mergeSnapshotDB(
 			if err := store.PutRawResponse(ctx, &r); err == nil {
 				res.RawLoaded++
 			}
+		}
+		if err := rRows.Err(); err != nil {
+			_ = rRows.Close()
+			return err
 		}
 		_ = rRows.Close()
 	}

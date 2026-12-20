@@ -297,12 +297,12 @@ func openMetadataFromZip(zipPath string) (io.ReadCloser, *zip.ReadCloser, error)
 		return nil, nil, fmt.Errorf("open launchbox zip %q: %w", zipPath, err)
 	}
 	for _, f := range zr.File {
-		// Reject zip-slip paths.
-		clean := filepath.Clean(f.Name)
-		if strings.Contains(clean, "..") || filepath.IsAbs(clean) {
+		// Reject zip-slip paths while allowing "..." in directory names and normalizing Windows '\'.
+		clean, ok := sanitizeZipDATEntry(f.Name)
+		if !ok {
 			continue
 		}
-		if strings.EqualFold(filepath.Base(clean), "Metadata.xml") {
+		if strings.EqualFold(filepath.Base(filepath.FromSlash(clean)), "Metadata.xml") {
 			rc, err := f.Open()
 			if err != nil {
 				_ = zr.Close()
@@ -344,10 +344,14 @@ func downloadLaunchBoxZip(ctx context.Context, rawURL string, maxBytes int64) (s
 	cleanup := func() { _ = os.Remove(tmpPath) }
 
 	written, err := io.Copy(tmp, io.LimitReader(resp.Body, maxBytes+1))
-	_ = tmp.Close()
+	closeErr := tmp.Close()
 	if err != nil {
 		cleanup()
 		return "", nil, err
+	}
+	if closeErr != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("close launchbox temp zip: %w", closeErr)
 	}
 	if written > maxBytes {
 		cleanup()

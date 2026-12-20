@@ -457,10 +457,12 @@ func (s *Service) queryGames(ctx context.Context, apicalypse string) ([]GameReco
 		if resp.StatusCode == http.StatusUnauthorized && !retriedAuth {
 			retriedAuth = true
 			s.tokens.Invalidate(tok)
+			lastErr = fmt.Errorf("igdb returned HTTP 401")
 			continue
 		}
 
 		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < 3 {
+			lastErr = fmt.Errorf("igdb returned HTTP %d", resp.StatusCode)
 			backoff := time.Duration(350+rand.IntN(450)) * time.Millisecond * time.Duration(attempt+1)
 			s.logger.Warn("igdb transient error, backing off", "status", resp.StatusCode, "backoff", backoff)
 			select {

@@ -272,11 +272,15 @@ func (s *Service) FetchMedia(
 			if err2 != nil {
 				return nil, err2
 			}
+			if st2 != http.StatusOK && st2 != http.StatusNotFound {
+				return nil, fmt.Errorf("steamgriddb fallback %s returned HTTP %d", endpoint, st2)
+			}
 			if st2 == http.StatusOK {
 				var parsed2 AssetsResponse
-				if uerr := json.Unmarshal(body2, &parsed2); uerr == nil {
-					best, ok = SelectBestAsset(parsed2.Data, s.cfg.SteamGridDB.AllowNSFW, s.cfg.SteamGridDB.AllowHumor)
+				if uerr := json.Unmarshal(body2, &parsed2); uerr != nil {
+					return nil, fmt.Errorf("decode steamgriddb fallback %s: %w", endpoint, uerr)
 				}
+				best, ok = SelectBestAsset(parsed2.Data, s.cfg.SteamGridDB.AllowNSFW, s.cfg.SteamGridDB.AllowHumor)
 			}
 		}
 
@@ -286,12 +290,13 @@ func (s *Service) FetchMedia(
 		}
 
 		// Validate CDN artwork URL against SteamGridDB HTTPS allowlist before downloading.
-		parsedURL, uerr := url.Parse(strings.TrimSpace(best.URL))
+		trimmedURL := strings.TrimSpace(best.URL)
+		parsedURL, uerr := url.Parse(trimmedURL)
 		if uerr != nil || !upstream.IsAllowedDomainURL(parsedURL.Scheme, parsedURL.Hostname(), s.allowedDomains, s.allowLoopback) {
 			return nil, fmt.Errorf("blocked unsafe steamgriddb media url")
 		}
 
-		req, err := http.NewRequestWithContext(workCtx, http.MethodGet, best.URL, nil)
+		req, err := http.NewRequestWithContext(workCtx, http.MethodGet, trimmedURL, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -370,7 +375,7 @@ func endpointForMediaType(normType string) (endpoint, preferredDimensions string
 
 func (s *Service) persistSteamGridDBID(ctx context.Context, game *storage.Game, id, fetchedAt int64) {
 	v := id
-	_, _ = s.store.UpsertGame(ctx, storage.UpsertGameInput{
+	if _, err := s.store.UpsertGame(ctx, storage.UpsertGameInput{
 		SystemSlug:        game.SystemSlug,
 		CanonicalTitle:    game.CanonicalTitle,
 		SteamGridDBID:     &v,
@@ -378,7 +383,9 @@ func (s *Service) persistSteamGridDBID(ctx context.Context, game *storage.Game, 
 		FetchedAt:         fetchedAt,
 		FieldSources:      map[string]string{"steamgriddb_id": "steamgriddb"},
 		ProviderFetchedAt: map[string]int64{"steamgriddb": fetchedAt},
-	})
+	}); err != nil {
+		s.logger.Warn("failed to persist steamgriddb_id", "game_id", game.ID, "steamgriddb_id", id, "error", err)
+	}
 }
 
 func (s *Service) getJSONWithRetry(ctx context.Context, targetURL string) (int, []byte, error) {

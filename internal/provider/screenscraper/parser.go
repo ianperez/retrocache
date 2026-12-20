@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -248,7 +249,8 @@ func ParseEnvelope(body []byte, format string) (*APIEnvelope, error) {
 			return nil, fmt.Errorf("parse screenscraper json: %w", err)
 		}
 	case "xml":
-		if trimmed[0] != '<' || bytes.HasPrefix(bytes.ToLower(trimmed), []byte("<!doctype html")) || bytes.HasPrefix(bytes.ToLower(trimmed), []byte("<html")) {
+		prefix := bytes.ToLower(trimmed[:min(len(trimmed), 16)])
+		if trimmed[0] != '<' || bytes.HasPrefix(prefix, []byte("<!doctype html")) || bytes.HasPrefix(prefix, []byte("<html")) {
 			return nil, fmt.Errorf("expected XML payload, got %q", preview(trimmed))
 		}
 		if err := xml.Unmarshal(trimmed, &env); err != nil {
@@ -363,7 +365,7 @@ func ExtractUpsertInput(
 		in.Players = strings.TrimSpace(string(jeu.Joueurs.Text))
 	}
 	if jeu.Note != nil {
-		if n, err := strconv.ParseFloat(strings.TrimSpace(string(jeu.Note.Text)), 64); err == nil && n >= 0 {
+		if n, err := strconv.ParseFloat(strings.TrimSpace(string(jeu.Note.Text)), 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 0 {
 			norm := n / 20.0
 			if norm > 1.0 {
 				norm = 1.0

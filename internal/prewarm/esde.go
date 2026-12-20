@@ -118,49 +118,20 @@ func importESDELayout(
 ) (*ImportStats, error) {
 	gamelistsRoot := filepath.Join(opts.ESDEDir, "gamelists")
 	mediaRoot := filepath.Join(opts.ESDEDir, "downloaded_media")
-
-	entries, err := os.ReadDir(gamelistsRoot)
-	if err != nil {
-		return nil, fmt.Errorf("read ES-DE gamelists dir %q: %w", gamelistsRoot, err)
-	}
-
 	stats := &ImportStats{}
 	now := time.Now().UTC().Unix()
-	filterSlug := ""
-	if opts.SystemSlug != "" {
-		if resolved, ok := systems.ResolveSlug(opts.SystemSlug); ok {
-			filterSlug = resolved
-		} else {
-			filterSlug = strings.ToLower(strings.TrimSpace(opts.SystemSlug))
-		}
-	}
 
-	for _, e := range entries {
-		if ctx.Err() != nil {
-			return stats, ctx.Err()
-		}
-		if !e.IsDir() {
-			continue
-		}
-		rawSys := e.Name()
-		slug := strings.ToLower(rawSys)
-		if resolved, ok := systems.ResolveSlug(rawSys); ok {
-			slug = resolved
-		}
-		if filterSlug != "" && slug != filterSlug {
-			continue
-		}
-
+	err := walkSystemDirs(ctx, gamelistsRoot, opts.SystemSlug, systems, func(rawSys, slug string) error {
 		glPath := filepath.Join(gamelistsRoot, rawSys, "gamelist.xml")
 		rawXML, err := os.ReadFile(glPath)
 		if err != nil {
-			continue
+			return nil
 		}
 
 		var gl esdeGameListXML
 		if err := xml.Unmarshal(rawXML, &gl); err != nil {
 			logger.Warn("failed to parse gamelist.xml", "path", glPath, "error", err)
-			continue
+			return nil
 		}
 		stats.FilesProcessed++
 
@@ -178,8 +149,7 @@ func importESDELayout(
 					if mf.IsDir() {
 						continue
 					}
-					stem := strings.ToLower(strings.TrimSuffix(mf.Name(), filepath.Ext(mf.Name())))
-					byStem[stem] = filepath.Join(dir, mf.Name())
+					byStem[strings.ToLower(fileStem(mf.Name()))] = filepath.Join(dir, mf.Name())
 				}
 				mediaIndex[folder] = byStem
 			}
@@ -187,7 +157,7 @@ func importESDELayout(
 
 		for _, g := range gl.Games {
 			if ctx.Err() != nil {
-				return stats, ctx.Err()
+				return ctx.Err()
 			}
 			relPath := strings.TrimPrefix(strings.TrimSpace(g.Path), "./")
 			if relPath == "" {
@@ -195,7 +165,7 @@ func importESDELayout(
 				continue
 			}
 			romBase := filepath.Base(strings.ReplaceAll(relPath, "\\", "/"))
-			romStem := strings.TrimSuffix(romBase, filepath.Ext(romBase))
+			romStem := fileStem(romBase)
 			title := firstNonEmptyStr(g.Name, romStem)
 
 			rh := storage.RomHash{
@@ -227,13 +197,6 @@ func importESDELayout(
 				rating = &rv
 			}
 
-			var genres []string
-			for _, part := range strings.Split(g.Genre, ",") {
-				if p := strings.TrimSpace(part); p != "" {
-					genres = append(genres, p)
-				}
-			}
-
 			relType := storage.InferReleaseTypeFromTitle(title)
 			if relType == "" {
 				relType = storage.InferReleaseTypeFromTitle(romStem)
@@ -259,53 +222,33 @@ func importESDELayout(
 				in.ReleaseDate = parseESDEDate(g.ReleaseDate)
 				in.Developer = strings.TrimSpace(g.Developer)
 				in.Publisher = strings.TrimSpace(g.Publisher)
-				in.Genres = genres
+				in.Genres = splitTrimmed(g.Genre, ",")
 				in.Players = strings.TrimSpace(g.Players)
 				in.Rating = rating
 			}
 
-			gid, created, err := store.UpsertGameWithStatus(ctx, in)
+			gid, err := upsertAndTrackGame(ctx, store, stats, in)
 			if err != nil {
-				return stats, fmt.Errorf("upsert ES-DE game %q: %w", title, err)
+				return fmt.Errorf("upsert ES-DE game %q: %w", title, err)
 			}
-			if created {
-				stats.GamesInserted++
-			} else {
-				stats.GamesMerged++
-			}
-			stats.HashesAdded++
 
 			if opts.ImportMedia && cas != nil {
 				stemKey := strings.ToLower(romStem)
 				for _, folder := range esdeMediaFolders {
-					filePath, found := mediaIndex[folder][stemKey]
-					if !found {
-						continue
-					}
-					ssMediaType := config.ResolveMediaType(folder)
-					cat := storage.ClassifyMediaCategory("esde_import", ssMediaType, "", "image")
-					pol := cfg.MediaPolicy(cat)
-					if !pol.Enabled {
-						continue
-					}
-					ck := sha256String(fmt.Sprintf("esde|%s|%d|%s", slug, gid, ssMediaType))
-					gameIDCopy := gid
-					if _, err := cas.CommitMediaFromFile(ctx, filePath, pol.MaxFileBytes, cat, storage.MetaCommitInfo{
-						CacheKey:  ck,
-						GameID:    &gameIDCopy,
-						Provider:  "esde",
-						Endpoint:  "esde_import",
-						MediaType: ssMediaType,
-					}); err == nil {
-						stats.MediaImported++
-					} else {
-						logger.Debug("skipped ES-DE media file", "file", filePath, "error", err)
+					if filePath, found := mediaIndex[folder][stemKey]; found {
+						commitLocalMedia(ctx, cfg, cas, stats, filePath, slug, "esde_import", "esde", config.ResolveMediaType(folder), gid, logger)
 					}
 				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		if stats.FilesProcessed == 0 && stats.GamesInserted == 0 && stats.GamesMerged == 0 {
+			return nil, fmt.Errorf("read ES-DE gamelists dir %q: %w", gamelistsRoot, err)
+		}
+		return stats, err
 	}
-
 	return stats, nil
 }
 
@@ -318,49 +261,21 @@ func importSkyscraperLayout(
 	opts ESDEOptions,
 	logger *slog.Logger,
 ) (*ImportStats, error) {
-	entries, err := os.ReadDir(opts.ESDEDir)
-	if err != nil {
-		return nil, fmt.Errorf("read skyscraper cache dir %q: %w", opts.ESDEDir, err)
-	}
-
 	stats := &ImportStats{}
 	now := time.Now().UTC().Unix()
-	filterSlug := ""
-	if opts.SystemSlug != "" {
-		if resolved, ok := systems.ResolveSlug(opts.SystemSlug); ok {
-			filterSlug = resolved
-		} else {
-			filterSlug = strings.ToLower(strings.TrimSpace(opts.SystemSlug))
-		}
-	}
 
-	for _, e := range entries {
-		if ctx.Err() != nil {
-			return stats, ctx.Err()
-		}
-		if !e.IsDir() {
-			continue
-		}
-		rawSys := e.Name()
-		slug := strings.ToLower(rawSys)
-		if resolved, ok := systems.ResolveSlug(rawSys); ok {
-			slug = resolved
-		}
-		if filterSlug != "" && slug != filterSlug {
-			continue
-		}
-
+	err := walkSystemDirs(ctx, opts.ESDEDir, opts.SystemSlug, systems, func(rawSys, slug string) error {
 		sysDir := filepath.Join(opts.ESDEDir, rawSys)
 		dbPath := filepath.Join(sysDir, "db.xml")
 		rawXML, err := os.ReadFile(dbPath)
 		if err != nil {
-			continue
+			return nil
 		}
 
 		var db skyscraperDBXML
 		if err := xml.Unmarshal(rawXML, &db); err != nil {
 			logger.Warn("failed to parse skyscraper db.xml", "path", dbPath, "error", err)
-			continue
+			return nil
 		}
 		stats.FilesProcessed++
 
@@ -393,7 +308,7 @@ func importSkyscraperLayout(
 
 		for sha1ID, sg := range byID {
 			if ctx.Err() != nil {
-				return stats, ctx.Err()
+				return ctx.Err()
 			}
 			title := sg.fields["title"]
 			if title == "" {
@@ -405,13 +320,6 @@ func importSkyscraperLayout(
 			if rv, err := strconv.ParseFloat(sg.fields["rating"], 64); err == nil && rv >= 0 && rv <= 1.0 {
 				rating = &rv
 			}
-			var genres []string
-			for _, g := range strings.Split(sg.fields["tags"], ",") {
-				if p := strings.TrimSpace(g); p != "" {
-					genres = append(genres, p)
-				}
-			}
-
 			var hashes []storage.RomHash
 			if len(sha1ID) == 40 {
 				hashes = append(hashes, storage.RomHash{SHA1: sha1ID, Source: "esde"})
@@ -431,50 +339,127 @@ func importSkyscraperLayout(
 				in.ReleaseDate = parseESDEDate(sg.fields["releasedate"])
 				in.Developer = sg.fields["developer"]
 				in.Publisher = sg.fields["publisher"]
-				in.Genres = genres
+				in.Genres = splitTrimmed(sg.fields["tags"], ",")
 				in.Players = sg.fields["players"]
 				in.Rating = rating
 			}
 
-			gid, created, err := store.UpsertGameWithStatus(ctx, in)
+			gid, err := upsertAndTrackGame(ctx, store, stats, in)
 			if err != nil {
-				return stats, err
+				return err
 			}
-			if created {
-				stats.GamesInserted++
-			} else {
-				stats.GamesMerged++
-			}
-			stats.HashesAdded += len(hashes)
 
 			if opts.ImportMedia && cas != nil {
 				for ssMediaType, relMedia := range sg.media {
 					candidate := filepath.Join(sysDir, filepath.FromSlash(relMedia))
-					if !isWithinDir(sysDir, candidate) {
-						continue
-					}
-					cat := storage.ClassifyMediaCategory("skyscraper_import", ssMediaType, "", "image")
-					pol := cfg.MediaPolicy(cat)
-					if !pol.Enabled {
-						continue
-					}
-					ck := sha256String(fmt.Sprintf("skyscraper|%s|%d|%s", slug, gid, ssMediaType))
-					gameIDCopy := gid
-					if _, err := cas.CommitMediaFromFile(ctx, candidate, pol.MaxFileBytes, cat, storage.MetaCommitInfo{
-						CacheKey:  ck,
-						GameID:    &gameIDCopy,
-						Provider:  "esde",
-						Endpoint:  "skyscraper_import",
-						MediaType: ssMediaType,
-					}); err == nil {
-						stats.MediaImported++
+					if isWithinDir(sysDir, candidate) {
+						commitLocalMedia(ctx, cfg, cas, stats, candidate, slug, "skyscraper_import", "skyscraper", ssMediaType, gid, logger)
 					}
 				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		if stats.FilesProcessed == 0 && stats.GamesInserted == 0 && stats.GamesMerged == 0 {
+			return nil, fmt.Errorf("read skyscraper cache dir %q: %w", opts.ESDEDir, err)
+		}
+		return stats, err
 	}
-
 	return stats, nil
+}
+
+// walkSystemDirs iterates subdirectories of rootDir, resolves each directory name via systems,
+// applies an optional single-system filterSlug, and invokes fn(rawDirName, resolvedSlug).
+func walkSystemDirs(
+	ctx context.Context,
+	rootDir, filterSlug string,
+	systems *config.SystemRegistry,
+	fn func(rawSys, slug string) error,
+) error {
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		return err
+	}
+	wantSys := resolveSystemFilter(filterSlug, systems)
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !e.IsDir() {
+			continue
+		}
+		rawSys := e.Name()
+		slug := strings.ToLower(rawSys)
+		if systems != nil {
+			if resolved, ok := systems.ResolveSlug(rawSys); ok {
+				slug = resolved
+			}
+		}
+		if wantSys != "" && !strings.EqualFold(slug, wantSys) {
+			continue
+		}
+		if err := fn(rawSys, slug); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveSystemFilter(raw string, systems *config.SystemRegistry) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if systems != nil {
+		if resolved, ok := systems.ResolveSlug(s); ok {
+			return resolved
+		}
+	}
+	return strings.ToLower(s)
+}
+
+func upsertAndTrackGame(ctx context.Context, store *storage.Store, stats *ImportStats, in storage.UpsertGameInput) (int64, error) {
+	gid, created, err := store.UpsertGameWithStatus(ctx, in)
+	if err != nil {
+		return 0, err
+	}
+	if created {
+		stats.GamesInserted++
+	} else {
+		stats.GamesMerged++
+	}
+	stats.HashesAdded += len(in.RomHashes)
+	return gid, nil
+}
+
+func commitLocalMedia(
+	ctx context.Context,
+	cfg *config.Config,
+	cas *storage.MediaCAS,
+	stats *ImportStats,
+	filePath, slug, endpoint, cachePrefix, ssMediaType string,
+	gid int64,
+	logger *slog.Logger,
+) {
+	cat := storage.ClassifyMediaCategory(endpoint, ssMediaType, "", "image")
+	pol := cfg.MediaPolicy(cat)
+	if !pol.Enabled {
+		return
+	}
+	ck := sha256String(fmt.Sprintf("%s|%s|%d|%s", cachePrefix, slug, gid, ssMediaType))
+	gameIDCopy := gid
+	if _, err := cas.CommitMediaFromFile(ctx, filePath, pol.MaxFileBytes, cat, storage.MetaCommitInfo{
+		CacheKey:  ck,
+		GameID:    &gameIDCopy,
+		Provider:  "esde",
+		Endpoint:  endpoint,
+		MediaType: ssMediaType,
+	}); err == nil {
+		stats.MediaImported++
+	} else if logger != nil {
+		logger.Debug("skipped local media file", "endpoint", endpoint, "file", filePath, "error", err)
+	}
 }
 
 // HashROMFile streams a ROM file in one pass to compute CRC32, MD5, and SHA1 alongside file size.
@@ -515,7 +500,7 @@ func parseESDEDate(raw string) string {
 	if s == "" {
 		return ""
 	}
-	// ES-DE format: YYYYMMDDTHHMMSS
+	// ES-DE format: YYYYMMDDTHHMMSS (preserving YYYY0000 / YYYYMM00 year-only entries).
 	if len(s) >= 8 {
 		y, m, d := s[0:4], s[4:6], s[6:8]
 		if _, err := strconv.Atoi(y); err == nil {

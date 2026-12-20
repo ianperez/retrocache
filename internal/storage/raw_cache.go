@@ -11,6 +11,16 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+const rawResponseSelectFrom = `
+		SELECT
+			pr.cache_key, pr.provider, pr.endpoint, pr.output_format,
+			pr.status_code, pr.content_type, pr.body_zstd,
+			COALESCE(pr.provider_game_id, ''), pr.game_id, COALESCE(pr.system_id, ''),
+			pr.fetched_at, pr.expires_at, pr.last_hit_at, pr.hit_count,
+			COALESCE(g.system_slug, ''), COALESCE(g.release_date, '')
+		FROM provider_responses pr
+		LEFT JOIN games g ON g.id = pr.game_id`
+
 var (
 	zstdEncOnce sync.Once
 	zstdDecOnce sync.Once
@@ -69,31 +79,13 @@ func (r *RawResponse) IsExpired(now time.Time) bool {
 
 // GetRawResponse retrieves a cached raw response by exact cache_key, joining game metadata for freshness checks.
 func (s *Store) GetRawResponse(ctx context.Context, cacheKey string) (*RawResponse, error) {
-	row := s.readDB.QueryRowContext(ctx, `
-		SELECT
-			pr.cache_key, pr.provider, pr.endpoint, pr.output_format,
-			pr.status_code, pr.content_type, pr.body_zstd,
-			COALESCE(pr.provider_game_id, ''), pr.game_id, COALESCE(pr.system_id, ''),
-			pr.fetched_at, pr.expires_at, pr.last_hit_at, pr.hit_count,
-			COALESCE(g.system_slug, ''), COALESCE(g.release_date, '')
-		FROM provider_responses pr
-		LEFT JOIN games g ON g.id = pr.game_id
-		WHERE pr.cache_key = ?
-	`, cacheKey)
+	row := s.readDB.QueryRowContext(ctx, rawResponseSelectFrom+` WHERE pr.cache_key = ?`, cacheKey)
 	return scanRawResponse(row)
 }
 
 // FindRawByGameID looks up a cached 200 raw response by provider game ID and exact output format.
 func (s *Store) FindRawByGameID(ctx context.Context, provider, endpoint, providerGameID, outputFormat string) (*RawResponse, error) {
-	row := s.readDB.QueryRowContext(ctx, `
-		SELECT
-			pr.cache_key, pr.provider, pr.endpoint, pr.output_format,
-			pr.status_code, pr.content_type, pr.body_zstd,
-			COALESCE(pr.provider_game_id, ''), pr.game_id, COALESCE(pr.system_id, ''),
-			pr.fetched_at, pr.expires_at, pr.last_hit_at, pr.hit_count,
-			COALESCE(g.system_slug, ''), COALESCE(g.release_date, '')
-		FROM provider_responses pr
-		LEFT JOIN games g ON g.id = pr.game_id
+	row := s.readDB.QueryRowContext(ctx, rawResponseSelectFrom+`
 		WHERE pr.provider = ? AND pr.endpoint = ? AND pr.provider_game_id = ? AND pr.output_format = ? AND pr.status_code = 200
 		ORDER BY pr.fetched_at DESC
 		LIMIT 1
@@ -103,15 +95,7 @@ func (s *Store) FindRawByGameID(ctx context.Context, provider, endpoint, provide
 
 // FindRawByGameIDAnyFormat looks up the freshest cached 200 raw response for a game in any format (for JSON<->XML conversion).
 func (s *Store) FindRawByGameIDAnyFormat(ctx context.Context, provider, endpoint, providerGameID string) (*RawResponse, error) {
-	row := s.readDB.QueryRowContext(ctx, `
-		SELECT
-			pr.cache_key, pr.provider, pr.endpoint, pr.output_format,
-			pr.status_code, pr.content_type, pr.body_zstd,
-			COALESCE(pr.provider_game_id, ''), pr.game_id, COALESCE(pr.system_id, ''),
-			pr.fetched_at, pr.expires_at, pr.last_hit_at, pr.hit_count,
-			COALESCE(g.system_slug, ''), COALESCE(g.release_date, '')
-		FROM provider_responses pr
-		LEFT JOIN games g ON g.id = pr.game_id
+	row := s.readDB.QueryRowContext(ctx, rawResponseSelectFrom+`
 		WHERE pr.provider = ? AND pr.endpoint = ? AND pr.provider_game_id = ? AND pr.status_code = 200
 		ORDER BY pr.fetched_at DESC
 		LIMIT 1
@@ -166,23 +150,6 @@ func (s *Store) PutRawResponse(ctx context.Context, r *RawResponse) error {
 	}
 	compressed := getZstdEncoder().EncodeAll(r.Body, make([]byte, 0, len(r.Body)/2))
 
-	var gameID any
-	if r.GameID != nil {
-		gameID = *r.GameID
-	}
-	var expiresAt any
-	if r.ExpiresAt != nil {
-		expiresAt = *r.ExpiresAt
-	}
-	var providerGameID any
-	if r.ProviderGameID != "" {
-		providerGameID = r.ProviderGameID
-	}
-	var systemID any
-	if r.SystemID != "" {
-		systemID = r.SystemID
-	}
-
 	_, err := s.writeDB.ExecContext(ctx, `
 		INSERT INTO provider_responses (
 			cache_key, provider, endpoint, output_format, status_code, content_type,
@@ -200,7 +167,7 @@ func (s *Store) PutRawResponse(ctx context.Context, r *RawResponse) error {
 			last_hit_at = excluded.last_hit_at
 	`,
 		r.CacheKey, r.Provider, r.Endpoint, r.OutputFormat, r.StatusCode, r.ContentType,
-		compressed, providerGameID, gameID, systemID, r.FetchedAt, expiresAt, r.LastHitAt, r.HitCount,
+		compressed, nullStr(r.ProviderGameID), r.GameID, nullStr(r.SystemID), r.FetchedAt, r.ExpiresAt, r.LastHitAt, r.HitCount,
 	)
 	return err
 }

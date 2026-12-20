@@ -17,6 +17,7 @@ import (
 
 	"github.com/ianperez/retrocache/internal/config"
 	"github.com/ianperez/retrocache/internal/storage"
+	"github.com/ianperez/retrocache/internal/upstream"
 )
 
 const defaultLaunchBoxMetadataURL = "https://gamesdb.launchbox-app.com/Metadata.zip"
@@ -66,11 +67,8 @@ func ImportLaunchBox(
 	store *storage.Store,
 	systems *config.SystemRegistry,
 	opts LaunchBoxOptions,
-	logger *slog.Logger,
+	_ *slog.Logger,
 ) (*ImportStats, error) {
-	if logger == nil {
-		logger = slog.Default()
-	}
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = 2000
 	}
@@ -121,14 +119,8 @@ func ImportLaunchBox(
 
 	filterSet := make(map[string]struct{}, len(opts.SystemsFilter))
 	for _, s := range opts.SystemsFilter {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			continue
-		}
-		if resolved, ok := systems.ResolveSlug(s); ok {
-			filterSet[resolved] = struct{}{}
-		} else {
-			filterSet[strings.ToLower(s)] = struct{}{}
+		if slug := resolveSystemFilter(s, systems); slug != "" {
+			filterSet[slug] = struct{}{}
 		}
 	}
 
@@ -152,24 +144,8 @@ func streamLaunchBoxXML(
 	stats := &ImportStats{}
 	now := time.Now().UTC().Unix()
 
-	batch := make([]storage.UpsertGameInput, 0, batchSize)
+	batcher := newGameBatcher(store, stats, batchSize)
 	altNames := make(map[int64][]string)
-
-	flush := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		res, err := store.UpsertGamesBatch(ctx, batch)
-		if err != nil {
-			return err
-		}
-		stats.GamesInserted += res.Inserted
-		stats.GamesMerged += res.Merged
-		stats.GamesSkipped += res.Skipped
-		stats.HashesAdded += res.HashesAdded
-		batch = batch[:0]
-		return nil
-	}
 
 	for {
 		if ctx.Err() != nil {
@@ -213,18 +189,8 @@ func streamLaunchBoxXML(
 
 			var rating *float64
 			if rVal, err := strconv.ParseFloat(strings.TrimSpace(g.CommunityRating), 64); err == nil && rVal > 0 {
-				norm := rVal / 5.0
-				if norm > 1.0 {
-					norm = 1.0
-				}
+				norm := min(rVal/5.0, 1.0)
 				rating = &norm
-			}
-
-			var genres []string
-			for _, part := range strings.Split(g.Genres, ";") {
-				if p := strings.TrimSpace(part); p != "" {
-					genres = append(genres, p)
-				}
 			}
 
 			var nestedAlts []string
@@ -242,7 +208,7 @@ func streamLaunchBoxXML(
 
 			relType, _ := storage.NormalizeReleaseType(g.ReleaseType)
 
-			in := storage.UpsertGameInput{
+			if err := batcher.Add(ctx, storage.UpsertGameInput{
 				SystemSlug:     slug,
 				CanonicalTitle: title,
 				AltTitles:      nestedAlts,
@@ -250,7 +216,7 @@ func streamLaunchBoxXML(
 				ReleaseDate:    parseLaunchBoxDate(g.ReleaseDate, g.ReleaseYear),
 				Developer:      strings.TrimSpace(g.Developer),
 				Publisher:      strings.TrimSpace(g.Publisher),
-				Genres:         genres,
+				Genres:         splitTrimmed(g.Genres, ";"),
 				Players:        strings.TrimSpace(g.MaxPlayers),
 				Rating:         rating,
 				Region:         strings.ToLower(strings.TrimSpace(g.Region)),
@@ -258,12 +224,8 @@ func streamLaunchBoxXML(
 				LaunchBoxID:    lbID,
 				Source:         "launchbox",
 				FetchedAt:      now,
-			}
-			batch = append(batch, in)
-			if len(batch) >= batchSize {
-				if err := flush(); err != nil {
-					return stats, err
-				}
+			}); err != nil {
+				return stats, err
 			}
 
 		case "GameAlternateName":
@@ -277,7 +239,7 @@ func streamLaunchBoxXML(
 		}
 	}
 
-	if err := flush(); err != nil {
+	if err := batcher.Flush(ctx); err != nil {
 		return stats, err
 	}
 
@@ -323,7 +285,7 @@ func downloadLaunchBoxZip(ctx context.Context, rawURL string, maxBytes int64) (s
 	if err != nil {
 		return "", nil, err
 	}
-	req.Header.Set("User-Agent", "RetroCache/0.1")
+	req.Header.Set("User-Agent", upstream.UserAgent)
 
 	client := &http.Client{Timeout: 5 * time.Minute}
 	resp, err := client.Do(req)
@@ -341,23 +303,10 @@ func downloadLaunchBoxZip(ctx context.Context, rawURL string, maxBytes int64) (s
 		return "", nil, err
 	}
 	tmpPath := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpPath) }
-
-	written, err := io.Copy(tmp, io.LimitReader(resp.Body, maxBytes+1))
-	closeErr := tmp.Close()
-	if err != nil {
-		cleanup()
-		return "", nil, err
+	if _, err := copyToOpenFileLimited(tmp, tmpPath, resp.Body, maxBytes); err != nil {
+		return "", nil, fmt.Errorf("download launchbox archive: %w", err)
 	}
-	if closeErr != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("close launchbox temp zip: %w", closeErr)
-	}
-	if written > maxBytes {
-		cleanup()
-		return "", nil, fmt.Errorf("launchbox archive exceeded max size (%d bytes)", maxBytes)
-	}
-	return tmpPath, cleanup, nil
+	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
 }
 
 func parseLaunchBoxDate(releaseDate, releaseYear string) string {

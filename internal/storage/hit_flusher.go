@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"log/slog"
 	"sync"
 	"time"
@@ -19,9 +20,9 @@ type HitFlusher struct {
 	store  *Store
 	logger *slog.Logger
 
-	mu           sync.Mutex
-	respTouches  map[string]hitDelta
-	blobTouches  map[string]hitDelta
+	mu          sync.Mutex
+	respTouches map[string]hitDelta
+	blobTouches map[string]hitDelta
 }
 
 // NewHitFlusher constructs a HitFlusher bound to store.
@@ -39,27 +40,21 @@ func NewHitFlusher(store *Store, logger *slog.Logger) *HitFlusher {
 
 // TouchResponse records a cache hit on a provider_responses row.
 func (f *HitFlusher) TouchResponse(cacheKey string, now time.Time) {
-	ts := now.UTC().Unix()
-	f.mu.Lock()
-	d := f.respTouches[cacheKey]
-	d.count++
-	if ts > d.lastUnix {
-		d.lastUnix = ts
-	}
-	f.respTouches[cacheKey] = d
-	f.mu.Unlock()
+	f.recordTouch(&f.respTouches, cacheKey, now)
 }
 
 // TouchBlob records an access on a media_blobs row.
 func (f *HitFlusher) TouchBlob(sha256Hex string, now time.Time) {
+	f.recordTouch(&f.blobTouches, sha256Hex, now)
+}
+
+func (f *HitFlusher) recordTouch(target *map[string]hitDelta, key string, now time.Time) {
 	ts := now.UTC().Unix()
 	f.mu.Lock()
-	d := f.blobTouches[sha256Hex]
+	d := (*target)[key]
 	d.count++
-	if ts > d.lastUnix {
-		d.lastUnix = ts
-	}
-	f.blobTouches[sha256Hex] = d
+	d.lastUnix = max(d.lastUnix, ts)
+	(*target)[key] = d
 	f.mu.Unlock()
 }
 
@@ -84,44 +79,22 @@ func (f *HitFlusher) Flush(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if len(resps) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `
-			UPDATE provider_responses
-			SET hit_count = hit_count + ?, last_hit_at = MAX(last_hit_at, ?)
-			WHERE cache_key = ?
-		`)
-		if err != nil {
-			f.requeue(resps, blobs)
-			return err
-		}
-		for k, d := range resps {
-			if _, err := stmt.ExecContext(ctx, d.count, d.lastUnix, k); err != nil {
-				_ = stmt.Close()
-				f.requeue(resps, blobs)
-				return err
-			}
-		}
-		_ = stmt.Close()
+	if err := flushTouchMapTx(ctx, tx, `
+		UPDATE provider_responses
+		SET hit_count = hit_count + ?, last_hit_at = MAX(last_hit_at, ?)
+		WHERE cache_key = ?
+	`, resps); err != nil {
+		f.requeue(resps, blobs)
+		return err
 	}
 
-	if len(blobs) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `
-			UPDATE media_blobs
-			SET access_count = access_count + ?, last_accessed_at = MAX(last_accessed_at, ?)
-			WHERE sha256 = ?
-		`)
-		if err != nil {
-			f.requeue(resps, blobs)
-			return err
-		}
-		for sha, d := range blobs {
-			if _, err := stmt.ExecContext(ctx, d.count, d.lastUnix, sha); err != nil {
-				_ = stmt.Close()
-				f.requeue(resps, blobs)
-				return err
-			}
-		}
-		_ = stmt.Close()
+	if err := flushTouchMapTx(ctx, tx, `
+		UPDATE media_blobs
+		SET access_count = access_count + ?, last_accessed_at = MAX(last_accessed_at, ?)
+		WHERE sha256 = ?
+	`, blobs); err != nil {
+		f.requeue(resps, blobs)
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -131,24 +104,36 @@ func (f *HitFlusher) Flush(ctx context.Context) error {
 	return nil
 }
 
+func flushTouchMapTx(ctx context.Context, tx *sql.Tx, query string, touches map[string]hitDelta) error {
+	if len(touches) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for k, d := range touches {
+		if _, err := stmt.ExecContext(ctx, d.count, d.lastUnix, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (f *HitFlusher) requeue(resps, blobs map[string]hitDelta) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for k, d := range resps {
-		cur := f.respTouches[k]
+	mergeTouchMap(f.respTouches, resps)
+	mergeTouchMap(f.blobTouches, blobs)
+}
+
+func mergeTouchMap(dst, src map[string]hitDelta) {
+	for k, d := range src {
+		cur := dst[k]
 		cur.count += d.count
-		if d.lastUnix > cur.lastUnix {
-			cur.lastUnix = d.lastUnix
-		}
-		f.respTouches[k] = cur
-	}
-	for k, d := range blobs {
-		cur := f.blobTouches[k]
-		cur.count += d.count
-		if d.lastUnix > cur.lastUnix {
-			cur.lastUnix = d.lastUnix
-		}
-		f.blobTouches[k] = cur
+		cur.lastUnix = max(cur.lastUnix, d.lastUnix)
+		dst[k] = cur
 	}
 }
 
@@ -175,33 +160,4 @@ func (f *HitFlusher) RunPeriodic(ctx context.Context, interval time.Duration) {
 			}
 		}
 	}
-}
-
-// PurgeExpired removes expired rows from provider_responses and media_assets in batches.
-func (s *Store) PurgeExpired(ctx context.Context, now time.Time) (int64, error) {
-	cutoff := now.UTC().Unix()
-	var total int64
-
-	res, err := s.writeDB.ExecContext(ctx, `
-		DELETE FROM provider_responses
-		WHERE expires_at IS NOT NULL AND expires_at < ?
-	`, cutoff)
-	if err != nil {
-		return 0, err
-	}
-	if n, err := res.RowsAffected(); err == nil {
-		total += n
-	}
-
-	res, err = s.writeDB.ExecContext(ctx, `
-		DELETE FROM media_assets
-		WHERE expires_at IS NOT NULL AND expires_at < ?
-	`, cutoff)
-	if err != nil {
-		return total, err
-	}
-	if n, err := res.RowsAffected(); err == nil {
-		total += n
-	}
-	return total, nil
 }

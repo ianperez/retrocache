@@ -16,15 +16,19 @@ const (
 	ReleaseTypeBIOS       = "bios"
 )
 
-// UnofficialReleaseTypes lists all canonical release_type values excluded by hide_unofficial=true.
-var UnofficialReleaseTypes = []string{
-	ReleaseTypeROMHack,
-	ReleaseTypeHomebrew,
-	ReleaseTypeUnlicensed,
-	ReleaseTypePrototype,
-	ReleaseTypeDemo,
-	ReleaseTypeBIOS,
-}
+// unofficialReleaseTypes lists all canonical release_type values excluded by hide_unofficial=true.
+var (
+	unofficialReleaseTypes = []string{
+		ReleaseTypeROMHack,
+		ReleaseTypeHomebrew,
+		ReleaseTypeUnlicensed,
+		ReleaseTypePrototype,
+		ReleaseTypeDemo,
+		ReleaseTypeBIOS,
+	}
+
+	unofficialReleaseTypesSQL = "'" + strings.Join(unofficialReleaseTypes, "', '") + "'"
+)
 
 // IsUnofficialReleaseType reports whether rt is one of the canonical unofficial release types.
 func IsUnofficialReleaseType(rt string) bool {

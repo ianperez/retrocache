@@ -7,7 +7,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -104,30 +103,10 @@ func (m *TrickleManager) Status() TrickleStatus {
 
 // Start launches an asynchronous background trickle job (for POST /v1/admin/prewarm).
 func (m *TrickleManager) Start(req TrickleRequest) (TrickleStatus, error) {
-	if err := m.validateTrickleRequest(&req); err != nil {
+	jobCtx, cancel, snap, err := m.beginJob(m.rootCtx, &req, true)
+	if err != nil {
 		return TrickleStatus{}, err
 	}
-
-	m.mu.Lock()
-	if m.cancelJob != nil {
-		m.mu.Unlock()
-		return TrickleStatus{}, ErrTrickleAlreadyRunning
-	}
-
-	jobCtx, cancel := context.WithCancel(m.rootCtx)
-	m.cancelJob = cancel
-	now := time.Now().UTC()
-	m.status = TrickleStatus{
-		JobID:     m.nextJobID(now),
-		State:     "running",
-		Mode:      req.Mode,
-		Provider:  req.Provider,
-		StartedAt: now.Unix(),
-	}
-	snap := m.status
-	m.wg.Add(1)
-	m.mu.Unlock()
-
 	go func() {
 		defer m.wg.Done()
 		defer cancel()
@@ -138,15 +117,25 @@ func (m *TrickleManager) Start(req TrickleRequest) (TrickleStatus, error) {
 
 // RunSync executes a trickle job synchronously (for CLI `retrocache prewarm`).
 func (m *TrickleManager) RunSync(ctx context.Context, req TrickleRequest) (TrickleStatus, error) {
-	if err := m.validateTrickleRequest(&req); err != nil {
+	jobCtx, cancel, _, err := m.beginJob(ctx, &req, false)
+	if err != nil {
 		return TrickleStatus{}, err
 	}
-	m.mu.Lock()
-	if m.cancelJob != nil {
-		m.mu.Unlock()
-		return TrickleStatus{}, ErrTrickleAlreadyRunning
+	defer cancel()
+	m.execute(jobCtx, req)
+	return m.Status(), nil
+}
+
+func (m *TrickleManager) beginJob(parentCtx context.Context, req *TrickleRequest, trackWG bool) (context.Context, context.CancelFunc, TrickleStatus, error) {
+	if err := m.validateTrickleRequest(req); err != nil {
+		return nil, nil, TrickleStatus{}, err
 	}
-	jobCtx, cancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cancelJob != nil {
+		return nil, nil, TrickleStatus{}, ErrTrickleAlreadyRunning
+	}
+	jobCtx, cancel := context.WithCancel(parentCtx)
 	m.cancelJob = cancel
 	now := time.Now().UTC()
 	m.status = TrickleStatus{
@@ -156,11 +145,10 @@ func (m *TrickleManager) RunSync(ctx context.Context, req TrickleRequest) (Trick
 		Provider:  req.Provider,
 		StartedAt: now.Unix(),
 	}
-	m.mu.Unlock()
-
-	defer cancel()
-	m.execute(jobCtx, req)
-	return m.Status(), nil
+	if trackWG {
+		m.wg.Add(1)
+	}
+	return jobCtx, cancel, m.status, nil
 }
 
 // Cancel stops any active trickle job cleanly. Returns true if a job was running.
@@ -276,159 +264,137 @@ func (m *TrickleManager) finishWithState(state, lastErr string) {
 func (m *TrickleManager) collectTargets(ctx context.Context, req TrickleRequest) ([]storage.LookupQuery, error) {
 	switch req.Mode {
 	case "missing_db":
-		limit := req.Limit
-		if limit <= 0 {
-			limit = 1000
-		}
-		sysSlug := req.SystemSlug
-		if sysSlug != "" && m.systems != nil {
-			if resolved, ok := m.systems.ResolveSlug(sysSlug); ok {
-				sysSlug = resolved
-			}
-		}
-		games, err := m.store.ListGamesMissingProvider(ctx, req.Provider, sysSlug, limit)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]storage.LookupQuery, 0, len(games))
-		for _, g := range games {
-			hashes, _ := m.store.ListGameRomHashes(ctx, g.ID)
-			lq := storage.LookupQuery{SystemSlug: g.SystemSlug}
-			if g.ScreenScraperID != nil && *g.ScreenScraperID > 0 {
-				lq.ScreenScraperID = *g.ScreenScraperID
-			}
-			if g.IGDBID != nil && *g.IGDBID > 0 {
-				lq.IGDBID = *g.IGDBID
-			}
-			if g.SteamGridDBID != nil && *g.SteamGridDBID > 0 {
-				lq.SteamGridDBID = *g.SteamGridDBID
-			}
-			if best, ok := selectBestRomHash(hashes); ok {
-				lq.CRC32 = best.CRC32
-				lq.MD5 = best.MD5
-				lq.SHA1 = best.SHA1
-				lq.RomSize = best.RomSize
-				lq.RomFilename = best.RomFilename
-			} else {
-				lq.RomFilename = g.CanonicalTitle
-			}
-			out = append(out, lq)
-		}
-		return out, nil
-
+		return m.collectMissingDBTargets(ctx, req)
 	case "dat":
-		var out []storage.LookupQuery
-		err := WalkDATSource(ctx, req.Path, defaultDATEntryMaxBytes, defaultDATArchiveMaxBytes, true, func(entryName string, r io.Reader) error {
-			stem := strings.TrimSuffix(filepath.Base(entryName), filepath.Ext(entryName))
-			slug := req.SystemSlug
-			if slug != "" && m.systems != nil {
-				if resolved, ok := m.systems.ResolveSlug(slug); ok {
-					slug = resolved
-				}
-			}
-			return StreamDAT(r, func(headerName string) error {
-				if req.SystemSlug == "" {
-					if s, _, ok := resolveLibretroSystem("", headerName, stem, m.systems); ok {
-						slug = s
-					}
-				}
-				return nil
-			}, func(g DATGame) error {
-				if slug == "" {
-					if s, _, ok := resolveLibretroSystem("", "", stem, m.systems); ok {
-						slug = s
-					}
-				}
-				for _, r := range g.Roms {
-					out = append(out, storage.LookupQuery{
-						SystemSlug:  slug,
-						CRC32:       r.CRC32,
-						MD5:         r.MD5,
-						SHA1:        r.SHA1,
-						RomSize:     r.RomSize,
-						RomFilename: r.RomFilename,
-					})
-					if req.Limit > 0 && len(out) >= req.Limit {
-						return errStopDAT
-					}
-				}
-				return nil
-			})
-		})
-		if err != nil {
-			return nil, err
-		}
-		return out, nil
-
+		return m.collectDATTargets(ctx, req)
 	case "roms_dir":
-		maxHash := req.MaxHashBytes
-		if maxHash == 0 {
-			maxHash = DefaultMaxHashBytes
-		}
-		entries, err := os.ReadDir(req.Path)
-		if err != nil {
-			return nil, err
-		}
-		wantSys := strings.TrimSpace(req.SystemSlug)
-		if wantSys != "" && m.systems != nil {
-			if resolved, ok := m.systems.ResolveSlug(wantSys); ok {
-				wantSys = resolved
-			}
-		}
-		var out []storage.LookupQuery
-		for _, e := range entries {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if !e.IsDir() {
-				continue
-			}
-			rawSys := e.Name()
-			slug := strings.ToLower(rawSys)
-			if m.systems != nil {
-				if resolved, ok := m.systems.ResolveSlug(rawSys); ok {
-					slug = resolved
-				}
-			}
-			if wantSys != "" && !strings.EqualFold(slug, wantSys) {
-				continue
-			}
-			sysDir := filepath.Join(req.Path, rawSys)
-			if walkErr := filepath.WalkDir(sysDir, func(p string, d fs.DirEntry, walkErr error) error {
-				if walkErr != nil || d.IsDir() {
-					return nil
-				}
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				rh, herr := HashROMFile(p, maxHash)
-				if herr != nil {
-					return nil
-				}
-				out = append(out, storage.LookupQuery{
-					SystemSlug:  slug,
-					CRC32:       rh.CRC32,
-					MD5:         rh.MD5,
-					SHA1:        rh.SHA1,
-					RomSize:     rh.RomSize,
-					RomFilename: rh.RomFilename,
-				})
-				if req.Limit > 0 && len(out) >= req.Limit {
-					return fs.SkipAll
-				}
-				return nil
-			}); walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
-				return nil, walkErr
-			}
-			if req.Limit > 0 && len(out) >= req.Limit {
-				break
-			}
-		}
-		return out, nil
-
+		return m.collectRomsDirTargets(ctx, req)
 	default:
 		return nil, fmt.Errorf("unsupported prewarm mode %q", req.Mode)
 	}
+}
+
+func (m *TrickleManager) collectMissingDBTargets(ctx context.Context, req TrickleRequest) ([]storage.LookupQuery, error) {
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 1000
+	}
+	sysSlug := resolveSystemFilter(req.SystemSlug, m.systems)
+	games, err := m.store.ListGamesMissingProvider(ctx, req.Provider, sysSlug, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]storage.LookupQuery, 0, len(games))
+	for _, g := range games {
+		hashes, _ := m.store.ListGameRomHashes(ctx, g.ID)
+		lq := storage.LookupQuery{SystemSlug: g.SystemSlug}
+		if g.ScreenScraperID != nil && *g.ScreenScraperID > 0 {
+			lq.ScreenScraperID = *g.ScreenScraperID
+		}
+		if g.IGDBID != nil && *g.IGDBID > 0 {
+			lq.IGDBID = *g.IGDBID
+		}
+		if g.SteamGridDBID != nil && *g.SteamGridDBID > 0 {
+			lq.SteamGridDBID = *g.SteamGridDBID
+		}
+		if best, ok := selectBestRomHash(hashes); ok {
+			lq.CRC32 = best.CRC32
+			lq.MD5 = best.MD5
+			lq.SHA1 = best.SHA1
+			lq.RomSize = best.RomSize
+			lq.RomFilename = best.RomFilename
+		} else {
+			lq.RomFilename = g.CanonicalTitle
+		}
+		out = append(out, lq)
+	}
+	return out, nil
+}
+
+func (m *TrickleManager) collectDATTargets(ctx context.Context, req TrickleRequest) ([]storage.LookupQuery, error) {
+	var out []storage.LookupQuery
+	err := WalkDATSource(ctx, req.Path, defaultDATEntryMaxBytes, defaultDATArchiveMaxBytes, true, func(entryName string, r io.Reader) error {
+		stem := fileStem(entryName)
+		slug := resolveSystemFilter(req.SystemSlug, m.systems)
+		return StreamDAT(r, func(headerName string) error {
+			if req.SystemSlug == "" {
+				if s, _, ok := resolveLibretroSystem("", headerName, stem, m.systems); ok {
+					slug = s
+				}
+			}
+			return nil
+		}, func(g DATGame) error {
+			if slug == "" {
+				if s, _, ok := resolveLibretroSystem("", "", stem, m.systems); ok {
+					slug = s
+				}
+			}
+			for _, r := range g.Roms {
+				out = append(out, storage.LookupQuery{
+					SystemSlug:  slug,
+					CRC32:       r.CRC32,
+					MD5:         r.MD5,
+					SHA1:        r.SHA1,
+					RomSize:     r.RomSize,
+					RomFilename: r.RomFilename,
+				})
+				if req.Limit > 0 && len(out) >= req.Limit {
+					return errStopDAT
+				}
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (m *TrickleManager) collectRomsDirTargets(ctx context.Context, req TrickleRequest) ([]storage.LookupQuery, error) {
+	maxHash := req.MaxHashBytes
+	if maxHash == 0 {
+		maxHash = DefaultMaxHashBytes
+	}
+	var out []storage.LookupQuery
+	err := walkSystemDirs(ctx, req.Path, req.SystemSlug, m.systems, func(rawSys, slug string) error {
+		if req.Limit > 0 && len(out) >= req.Limit {
+			return fs.SkipAll
+		}
+		sysDir := filepath.Join(req.Path, rawSys)
+		walkErr := filepath.WalkDir(sysDir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil || d.IsDir() {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			rh, herr := HashROMFile(p, maxHash)
+			if herr != nil {
+				return nil
+			}
+			out = append(out, storage.LookupQuery{
+				SystemSlug:  slug,
+				CRC32:       rh.CRC32,
+				MD5:         rh.MD5,
+				SHA1:        rh.SHA1,
+				RomSize:     rh.RomSize,
+				RomFilename: rh.RomFilename,
+			})
+			if req.Limit > 0 && len(out) >= req.Limit {
+				return fs.SkipAll
+			}
+			return nil
+		})
+		if walkErr != nil && !errors.Is(walkErr, fs.SkipAll) {
+			return walkErr
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, fs.SkipAll) {
+		return nil, err
+	}
+	return out, nil
 }
 
 func selectBestRomHash(hashes []storage.RomHash) (storage.RomHash, bool) {

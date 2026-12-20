@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
@@ -13,11 +14,12 @@ import (
 	"hash/crc32"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,19 +28,28 @@ import (
 )
 
 var (
-	// ErrMediaTooLarge indicates an upstream media body exceeded max_file_bytes.
-	ErrMediaTooLarge = errors.New("media file exceeds max_file_bytes")
-	// ErrMediaInvalidBody indicates the sniffed payload is an error page / NOMEDIA text instead of valid media.
-	ErrMediaInvalidBody = errors.New("invalid or error media body")
-	// ErrMediaNotFoundBody indicates ScreenScraper returned a NOMEDIA sentinel body on HTTP 200.
-	ErrMediaNotFoundBody = errors.New("upstream returned NOMEDIA")
-	// ErrBlobMissing indicates the CAS file was absent on disk (self-healed).
+	// ErrBlobMissing indicates a DB media_blobs row existed but the backing file was absent on disk (self-healed).
 	ErrBlobMissing = errors.New("media blob missing on disk")
+	// ErrMediaTooLarge indicates an upstream media stream exceeded max_file_bytes.
+	ErrMediaTooLarge = errors.New("media exceeds max_file_bytes")
+	// ErrMediaInvalidBody indicates the upstream media body was HTML, an error text sentinel, or empty.
+	ErrMediaInvalidBody = errors.New("invalid media response body")
+	// ErrMediaNotFoundBody indicates ScreenScraper returned HTTP 200 with literal "NOMEDIA".
+	ErrMediaNotFoundBody = errors.New("upstream returned NOMEDIA sentinel")
 
 	validSHA256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
-// MediaBlob describes a deduplicated content-addressed blob stored on disk.
+const mediaAssetSelectColumns = `
+			a.cache_key, a.game_id, a.provider, a.endpoint, COALESCE(a.provider_game_id, ''),
+			a.media_type, COALESCE(a.region, ''), COALESCE(a.blob_sha256, ''),
+			a.status_code, a.fetched_at, a.expires_at,
+			COALESCE(b.crc32, ''), COALESCE(b.md5, ''), COALESCE(b.sha1, ''),
+			COALESCE(b.media_category, ''), COALESCE(b.content_type, ''),
+			COALESCE(b.size_bytes, 0), COALESCE(b.created_at, 0),
+			COALESCE(b.last_accessed_at, 0), COALESCE(b.access_count, 0)`
+
+// MediaBlob represents an extensionless content-addressed media file stored on disk.
 type MediaBlob struct {
 	SHA256         string `json:"sha256"`
 	CRC32          string `json:"crc32"`
@@ -71,6 +82,17 @@ type MediaAsset struct {
 // IsExpired reports whether a negative-cached media asset has expired.
 func (a *MediaAsset) IsExpired(now time.Time) bool {
 	return a.ExpiresAt != nil && *a.ExpiresAt <= now.UTC().Unix()
+}
+
+// MetaCommitInfo holds logical asset descriptors for CommitMediaFromReader / CommitMediaFromFile.
+type MetaCommitInfo struct {
+	CacheKey       string
+	GameID         *int64
+	Provider       string
+	Endpoint       string
+	ProviderGameID string
+	MediaType      string
+	Region         string
 }
 
 // MediaCAS manages extensionless SHA-256 blobs with 256-bucket striped RWMutex locking.
@@ -182,7 +204,6 @@ func (c *MediaCAS) GCOrphanBlobs(ctx context.Context) error {
 		}
 		lock := c.bucketFor(name)
 		lock.Lock()
-		// Re-check inside lock before deleting.
 		var exists int
 		err := c.store.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_blobs WHERE sha256 = ?`, name).Scan(&exists)
 		if err == nil && exists == 0 {
@@ -196,30 +217,22 @@ func (c *MediaCAS) GCOrphanBlobs(ctx context.Context) error {
 // LookupMediaAsset looks up a media_assets entry (including joined media_blobs metadata when present).
 func (c *MediaCAS) LookupMediaAsset(ctx context.Context, cacheKey string) (*MediaAsset, error) {
 	row := c.store.readDB.QueryRowContext(ctx, `
-		SELECT
-			a.cache_key, a.game_id, a.provider, a.endpoint, COALESCE(a.provider_game_id, ''),
-			a.media_type, COALESCE(a.region, ''), COALESCE(a.blob_sha256, ''),
-			a.status_code, a.fetched_at, a.expires_at,
-			COALESCE(b.crc32, ''), COALESCE(b.md5, ''), COALESCE(b.sha1, ''),
-			COALESCE(b.media_category, ''), COALESCE(b.content_type, ''),
-			COALESCE(b.size_bytes, 0), COALESCE(b.created_at, 0),
-			COALESCE(b.last_accessed_at, 0), COALESCE(b.access_count, 0)
+		SELECT`+mediaAssetSelectColumns+`
 		FROM media_assets a
 		LEFT JOIN media_blobs b ON b.sha256 = a.blob_sha256
 		WHERE a.cache_key = ?
 	`, cacheKey)
-	return scanMediaAssetRow(row)
+	a, err := scanMediaAsset(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return a, err
 }
 
 // ListGameMedia returns all available cached media assets (status_code = 200 and non-null blob) for a canonical game.
 func (c *MediaCAS) ListGameMedia(ctx context.Context, gameID int64) ([]MediaAsset, error) {
 	rows, err := c.store.readDB.QueryContext(ctx, `
-		SELECT
-			a.cache_key, a.game_id, a.provider, a.endpoint, COALESCE(a.provider_game_id, ''),
-			a.media_type, COALESCE(a.region, ''), a.blob_sha256,
-			a.status_code, a.fetched_at, a.expires_at,
-			b.crc32, b.md5, b.sha1, b.media_category, b.content_type,
-			b.size_bytes, b.created_at, b.last_accessed_at, b.access_count
+		SELECT`+mediaAssetSelectColumns+`
 		FROM media_assets a
 		JOIN media_blobs b ON b.sha256 = a.blob_sha256
 		WHERE a.game_id = ? AND a.status_code = 200 AND a.blob_sha256 IS NOT NULL
@@ -232,7 +245,7 @@ func (c *MediaCAS) ListGameMedia(ctx context.Context, gameID int64) ([]MediaAsse
 
 	var out []MediaAsset
 	for rows.Next() {
-		a, err := scanMediaAssetRows(rows)
+		a, err := scanMediaAsset(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -267,12 +280,7 @@ func (c *MediaCAS) ListGameMediaBatch(ctx context.Context, gameIDs []int64) (map
 	}
 
 	query := `
-		SELECT
-			a.cache_key, a.game_id, a.provider, a.endpoint, COALESCE(a.provider_game_id, ''),
-			a.media_type, COALESCE(a.region, ''), a.blob_sha256,
-			a.status_code, a.fetched_at, a.expires_at,
-			b.crc32, b.md5, b.sha1, b.media_category, b.content_type,
-			b.size_bytes, b.created_at, b.last_accessed_at, b.access_count
+		SELECT` + mediaAssetSelectColumns + `
 		FROM media_assets a
 		JOIN media_blobs b ON b.sha256 = a.blob_sha256
 		WHERE a.game_id IN (` + strings.Join(placeholders, ",") + `)
@@ -286,7 +294,7 @@ func (c *MediaCAS) ListGameMediaBatch(ctx context.Context, gameIDs []int64) (map
 	defer rows.Close()
 
 	for rows.Next() {
-		a, err := scanMediaAssetRows(rows)
+		a, err := scanMediaAsset(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -313,22 +321,19 @@ func (c *MediaCAS) FindGameMediaByType(ctx context.Context, gameID int64, mediaT
 		return nil, nil
 	}
 	// Deterministic provider-priority ordering before region matching.
-	sort.Slice(candidates, func(i, j int) bool {
-		ri, rj := sourceRank(candidates[i].Provider), sourceRank(candidates[j].Provider)
-		if ri != rj {
-			return ri > rj
+	slices.SortFunc(candidates, func(a, b MediaAsset) int {
+		if d := cmp.Compare(SourceRank(b.Provider), SourceRank(a.Provider)); d != 0 {
+			return d
 		}
-		if candidates[i].FetchedAt != candidates[j].FetchedAt {
-			return candidates[i].FetchedAt > candidates[j].FetchedAt
+		if d := cmp.Compare(b.FetchedAt, a.FetchedAt); d != 0 {
+			return d
 		}
-		return candidates[i].CacheKey < candidates[j].CacheKey
+		return cmp.Compare(a.CacheKey, b.CacheKey)
 	})
-	if len(preferredRegions) > 0 {
-		for _, pref := range preferredRegions {
-			for i := range candidates {
-				if strings.EqualFold(candidates[i].Region, pref) {
-					return &candidates[i], nil
-				}
+	for _, pref := range preferredRegions {
+		for i := range candidates {
+			if strings.EqualFold(candidates[i].Region, pref) {
+				return &candidates[i], nil
 			}
 		}
 	}
@@ -358,6 +363,60 @@ func (c *MediaCAS) PutNegativeMediaAsset(ctx context.Context, asset MediaAsset) 
 	return err
 }
 
+type stagedBlob struct {
+	tmpPath   string
+	sha256Hex string
+	crc32Hex  string
+	md5Hex    string
+	sha1Hex   string
+	written   int64
+}
+
+func (c *MediaCAS) stageAndHashTempFile(pattern string, r io.Reader, maxBytes int64) (*stagedBlob, error) {
+	tmpFile, err := os.CreateTemp(c.tmpDir, pattern)
+	if err != nil {
+		return nil, fmt.Errorf("create cas temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	ok := false
+	defer func() {
+		_ = tmpFile.Close()
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	sha256H := sha256.New()
+	crc32H := crc32.NewIEEE()
+	md5H := md5.New()
+	sha1H := sha1.New()
+	mw := io.MultiWriter(tmpFile, sha256H, crc32H, md5H, sha1H)
+
+	src := r
+	if maxBytes > 0 {
+		src = io.LimitReader(r, maxBytes+1)
+	}
+	written, err := io.Copy(mw, src)
+	if err != nil {
+		return nil, err
+	}
+	if maxBytes > 0 && written > maxBytes {
+		return nil, ErrMediaTooLarge
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, err
+	}
+	ok = true
+	return &stagedBlob{
+		tmpPath:   tmpPath,
+		sha256Hex: hex.EncodeToString(sha256H.Sum(nil)),
+		crc32Hex:  fmt.Sprintf("%08X", crc32H.Sum32()),
+		md5Hex:    hex.EncodeToString(md5H.Sum(nil)),
+		sha1Hex:   hex.EncodeToString(sha1H.Sum(nil)),
+		written:   written,
+	}, nil
+}
+
 // CommitMediaFromReader downloads from r into <media_dir>/tmp/, sniffs the first 512 bytes
 // to reject NOMEDIA/HTML/error bodies, computes sha256/crc32/md5/sha1 in one pass, enforces
 // maxFileBytes via LimitReader(max+1), and atomically commits into extensionless CAS + SQLite.
@@ -369,7 +428,6 @@ func (c *MediaCAS) CommitMediaFromReader(
 	categoryHint string,
 	asset MetaCommitInfo,
 ) (*MediaAsset, error) {
-	// Read first 512 bytes for sniffing & ScreenScraper text-sentinel detection.
 	sniffBuf := make([]byte, 512)
 	n, readErr := io.ReadFull(r, sniffBuf)
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
@@ -379,7 +437,6 @@ func (c *MediaCAS) CommitMediaFromReader(
 	if len(head) == 0 {
 		return nil, ErrMediaInvalidBody
 	}
-
 	if err := validateMediaHead(head, headerContentType); err != nil {
 		return nil, err
 	}
@@ -387,48 +444,18 @@ func (c *MediaCAS) CommitMediaFromReader(
 	contentType := resolveContentType(headerContentType, head)
 	category := ClassifyMediaCategory(asset.Endpoint, asset.MediaType, contentType, categoryHint)
 
-	tmpFile, err := os.CreateTemp(c.tmpDir, "cas-*.tmp")
+	staged, err := c.stageAndHashTempFile("cas-*.tmp", io.MultiReader(bytes.NewReader(head), r), maxFileBytes)
 	if err != nil {
-		return nil, fmt.Errorf("create cas temp file: %w", err)
+		return nil, err
 	}
-	tmpPath := tmpFile.Name()
 	cleanupTmp := true
 	defer func() {
-		_ = tmpFile.Close()
 		if cleanupTmp {
-			_ = os.Remove(tmpPath)
+			_ = os.Remove(staged.tmpPath)
 		}
 	}()
 
-	sha256H := sha256.New()
-	crc32H := crc32.NewIEEE()
-	md5H := md5.New()
-	sha1H := sha1.New()
-	mw := io.MultiWriter(tmpFile, sha256H, crc32H, md5H, sha1H)
-
-	combined := io.MultiReader(bytes.NewReader(head), r)
-	var src io.Reader = combined
-	if maxFileBytes > 0 {
-		src = io.LimitReader(combined, maxFileBytes+1)
-	}
-
-	written, err := io.Copy(mw, src)
-	if err != nil {
-		return nil, err
-	}
-	if maxFileBytes > 0 && written > maxFileBytes {
-		return nil, ErrMediaTooLarge
-	}
-	if err := tmpFile.Close(); err != nil {
-		return nil, err
-	}
-
-	sha256Hex := hex.EncodeToString(sha256H.Sum(nil))
-	crc32Hex := fmt.Sprintf("%08X", crc32H.Sum32())
-	md5Hex := hex.EncodeToString(md5H.Sum(nil))
-	sha1Hex := hex.EncodeToString(sha1H.Sum(nil))
-
-	dstPath, err := c.BlobPath(sha256Hex)
+	dstPath, err := c.BlobPath(staged.sha256Hex)
 	if err != nil {
 		return nil, err
 	}
@@ -437,11 +464,11 @@ func (c *MediaCAS) CommitMediaFromReader(
 	}
 
 	now := time.Now().UTC().Unix()
-	lock := c.bucketFor(sha256Hex)
+	lock := c.bucketFor(staged.sha256Hex)
 	lock.Lock()
 	defer lock.Unlock()
 
-	if err := os.Rename(tmpPath, dstPath); err != nil {
+	if err := os.Rename(staged.tmpPath, dstPath); err != nil {
 		return nil, fmt.Errorf("atomic rename into cas: %w", err)
 	}
 	cleanupTmp = false
@@ -460,7 +487,7 @@ func (c *MediaCAS) CommitMediaFromReader(
 		ON CONFLICT(sha256) DO UPDATE SET
 			last_accessed_at = excluded.last_accessed_at,
 			access_count = media_blobs.access_count + 1
-	`, sha256Hex, crc32Hex, md5Hex, sha1Hex, category, contentType, written, now, now); err != nil {
+	`, staged.sha256Hex, staged.crc32Hex, staged.md5Hex, staged.sha1Hex, category, contentType, staged.written, now, now); err != nil {
 		return nil, err
 	}
 
@@ -476,7 +503,7 @@ func (c *MediaCAS) CommitMediaFromReader(
 			fetched_at = excluded.fetched_at,
 			expires_at = NULL
 	`, asset.CacheKey, asset.GameID, asset.Provider, asset.Endpoint, nullStr(asset.ProviderGameID),
-		asset.MediaType, nullStr(asset.Region), sha256Hex, now); err != nil {
+		asset.MediaType, nullStr(asset.Region), staged.sha256Hex, now); err != nil {
 		return nil, err
 	}
 
@@ -492,17 +519,17 @@ func (c *MediaCAS) CommitMediaFromReader(
 		ProviderGameID: asset.ProviderGameID,
 		MediaType:      asset.MediaType,
 		Region:         asset.Region,
-		BlobSHA256:     sha256Hex,
+		BlobSHA256:     staged.sha256Hex,
 		StatusCode:     http.StatusOK,
 		FetchedAt:      now,
 		Blob: &MediaBlob{
-			SHA256:         sha256Hex,
-			CRC32:          crc32Hex,
-			MD5:            md5Hex,
-			SHA1:           sha1Hex,
+			SHA256:         staged.sha256Hex,
+			CRC32:          staged.crc32Hex,
+			MD5:            staged.md5Hex,
+			SHA1:           staged.sha1Hex,
 			MediaCategory:  category,
 			ContentType:    contentType,
-			SizeBytes:      written,
+			SizeBytes:      staged.written,
 			CreatedAt:      now,
 			LastAccessedAt: now,
 			AccessCount:    1,
@@ -510,15 +537,114 @@ func (c *MediaCAS) CommitMediaFromReader(
 	}, nil
 }
 
-// MetaCommitInfo holds logical asset descriptors for CommitMediaFromReader.
-type MetaCommitInfo struct {
-	CacheKey       string
-	GameID         *int64
-	Provider       string
-	Endpoint       string
-	ProviderGameID string
-	MediaType      string
-	Region         string
+// CommitMediaFromFile ingests a local media file (e.g. from ES-DE or Skyscraper) into the
+// extensionless SHA-256 CAS store and links it to media_assets.
+func (c *MediaCAS) CommitMediaFromFile(
+	ctx context.Context,
+	filePath string,
+	maxFileBytes int64,
+	categoryHint string,
+	asset MetaCommitInfo,
+) (*MediaAsset, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(filePath)))
+	return c.CommitMediaFromReader(ctx, f, ct, maxFileBytes, categoryHint, asset)
+}
+
+// ImportVerifiedBlob writes a blob stream from a portable snapshot into <media_dir>/tmp/,
+// verifies that its actual SHA-256 matches expectedSHA256, commits it atomically into CAS
+// under the bucket Lock, and upserts its metadata into media_blobs.
+func (c *MediaCAS) ImportVerifiedBlob(
+	ctx context.Context,
+	expectedSHA256 string,
+	meta MediaBlob,
+	r io.Reader,
+	maxBytes int64,
+) error {
+	if !validSHA256Re.MatchString(expectedSHA256) {
+		return fmt.Errorf("invalid snapshot blob sha256 %q", expectedSHA256)
+	}
+
+	staged, err := c.stageAndHashTempFile("snap-*.tmp", r, maxBytes)
+	if err != nil {
+		return err
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(staged.tmpPath)
+		}
+	}()
+
+	if staged.sha256Hex != expectedSHA256 {
+		return fmt.Errorf("snapshot blob checksum mismatch: expected %s, got %s", expectedSHA256, staged.sha256Hex)
+	}
+
+	dstPath, err := c.BlobPath(staged.sha256Hex)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+
+	now := time.Now().UTC().Unix()
+	if meta.CreatedAt == 0 {
+		meta.CreatedAt = now
+	}
+	if meta.LastAccessedAt == 0 {
+		meta.LastAccessedAt = now
+	}
+	if meta.MediaCategory == "" {
+		meta.MediaCategory = "image"
+	}
+	if meta.ContentType == "" {
+		meta.ContentType = "application/octet-stream"
+	}
+
+	lock := c.bucketFor(staged.sha256Hex)
+	lock.Lock()
+	defer lock.Unlock()
+
+	if err := os.Rename(staged.tmpPath, dstPath); err != nil {
+		return fmt.Errorf("commit snapshot blob into cas: %w", err)
+	}
+	cleanupTmp = false
+
+	_, err = c.store.writeDB.ExecContext(ctx, `
+		INSERT INTO media_blobs (
+			sha256, crc32, md5, sha1, media_category, content_type,
+			size_bytes, created_at, last_accessed_at, access_count
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+		ON CONFLICT(sha256) DO UPDATE SET
+			last_accessed_at = MAX(media_blobs.last_accessed_at, excluded.last_accessed_at)
+	`, staged.sha256Hex, staged.crc32Hex, staged.md5Hex, staged.sha1Hex, meta.MediaCategory, meta.ContentType, staged.written, meta.CreatedAt, meta.LastAccessedAt)
+	return err
+}
+
+// UpsertMediaAssetLink idempotently links a media_assets entry (used during snapshot import).
+func (c *MediaCAS) UpsertMediaAssetLink(ctx context.Context, asset MediaAsset) error {
+	now := time.Now().UTC().Unix()
+	if asset.FetchedAt == 0 {
+		asset.FetchedAt = now
+	}
+	_, err := c.store.writeDB.ExecContext(ctx, `
+		INSERT INTO media_assets (
+			cache_key, game_id, provider, endpoint, provider_game_id,
+			media_type, region, blob_sha256, status_code, fetched_at, expires_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(cache_key) DO UPDATE SET
+			game_id = COALESCE(media_assets.game_id, excluded.game_id),
+			blob_sha256 = COALESCE(media_assets.blob_sha256, excluded.blob_sha256),
+			status_code = CASE WHEN media_assets.status_code = 200 THEN 200 ELSE excluded.status_code END
+	`, asset.CacheKey, asset.GameID, asset.Provider, asset.Endpoint, nullStr(asset.ProviderGameID),
+		asset.MediaType, nullStr(asset.Region), nullStr(asset.BlobSHA256), asset.StatusCode, asset.FetchedAt, asset.ExpiresAt)
+	return err
 }
 
 // OpenBlob opens a CAS blob file for reading under its bucket RLock.
@@ -696,57 +822,26 @@ func validateMediaHead(head []byte, headerCT string) error {
 }
 
 func resolveContentType(headerCT string, head []byte) string {
-	hdr := strings.TrimSpace(strings.Split(headerCT, ";")[0])
+	before, _, _ := strings.Cut(headerCT, ";")
+	hdr := strings.TrimSpace(before)
 	if hdr != "" && !strings.EqualFold(hdr, "application/octet-stream") {
 		return hdr
 	}
 	return http.DetectContentType(head)
 }
 
-func scanMediaAssetRow(row *sql.Row) (*MediaAsset, error) {
-	var (
-		a         MediaAsset
-		gameID    sql.NullInt64
-		expiresAt sql.NullInt64
-		blob      MediaBlob
-	)
-	err := row.Scan(
-		&a.CacheKey, &gameID, &a.Provider, &a.Endpoint, &a.ProviderGameID,
-		&a.MediaType, &a.Region, &a.BlobSHA256,
-		&a.StatusCode, &a.FetchedAt, &expiresAt,
-		&blob.CRC32, &blob.MD5, &blob.SHA1,
-		&blob.MediaCategory, &blob.ContentType,
-		&blob.SizeBytes, &blob.CreatedAt, &blob.LastAccessedAt, &blob.AccessCount,
-	)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	if gameID.Valid {
-		v := gameID.Int64
-		a.GameID = &v
-	}
-	if expiresAt.Valid {
-		v := expiresAt.Int64
-		a.ExpiresAt = &v
-	}
-	if a.BlobSHA256 != "" {
-		blob.SHA256 = a.BlobSHA256
-		a.Blob = &blob
-	}
-	return &a, nil
+type rowScanner interface {
+	Scan(dest ...any) error
 }
 
-func scanMediaAssetRows(rows *sql.Rows) (*MediaAsset, error) {
+func scanMediaAsset(s rowScanner) (*MediaAsset, error) {
 	var (
 		a         MediaAsset
 		gameID    sql.NullInt64
 		expiresAt sql.NullInt64
 		blob      MediaBlob
 	)
-	if err := rows.Scan(
+	if err := s.Scan(
 		&a.CacheKey, &gameID, &a.Provider, &a.Endpoint, &a.ProviderGameID,
 		&a.MediaType, &a.Region, &a.BlobSHA256,
 		&a.StatusCode, &a.FetchedAt, &expiresAt,

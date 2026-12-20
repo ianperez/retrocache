@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/ianperez/retrocache/internal/config"
 )
 
 // TransportOptions configures the hardened outbound HTTP client.
@@ -24,22 +26,17 @@ type TransportOptions struct {
 const HopHeaderName = "X-RetroCache-Hop"
 
 // NewCustomResolver returns a Go-native *net.Resolver targeting upstreamDNS (handling IPv4,
-// bare or bracketed IPv6, and host:port, defaulting empty/omitted port to 53). Returns nil if empty.
+// bare or bracketed IPv6, and host:port, defaulting omitted port to 53). Returns nil if empty.
 func NewCustomResolver(upstreamDNS string) *net.Resolver {
-	dnsAddr := strings.TrimSpace(upstreamDNS)
-	if dnsAddr == "" {
+	raw := strings.TrimSpace(upstreamDNS)
+	if raw == "" {
 		return nil
 	}
-	if strings.HasPrefix(dnsAddr, "[") && strings.HasSuffix(dnsAddr, "]") {
-		host := strings.TrimSuffix(strings.TrimPrefix(dnsAddr, "["), "]")
-		dnsAddr = net.JoinHostPort(host, "53")
-	} else if h, p, err := net.SplitHostPort(dnsAddr); err == nil {
-		if p == "" {
-			p = "53"
-		}
-		dnsAddr = net.JoinHostPort(h, p)
+	var dnsAddr string
+	if host, port, err := config.ParseUpstreamDNS(raw); err == nil && host != "" {
+		dnsAddr = net.JoinHostPort(host, port)
 	} else {
-		dnsAddr = net.JoinHostPort(dnsAddr, "53")
+		dnsAddr = net.JoinHostPort(raw, "53")
 	}
 	return &net.Resolver{
 		PreferGo: true,

@@ -1,7 +1,6 @@
 package mitm
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -14,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/ianperez/retrocache/internal/upstream"
@@ -26,144 +24,6 @@ const (
 	passthroughDialTimeout      = 15 * time.Second
 	passthroughIdleTimeout      = 5 * time.Minute
 )
-
-var errSSRFBlocked = errors.New("passthrough target IP blocked by SSRF policy")
-
-var blockedSSRFPrefixes = []netip.Prefix{
-	// IPv4 special-use / non-public ranges
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	// IPv6 special-use / translation / documentation / deprecated ranges
-	netip.MustParsePrefix("::/96"),
-	netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("64:ff9b:1::/48"),
-	netip.MustParsePrefix("100::/64"),
-	netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("fec0::/10"),
-}
-
-func checkSSRFAddr(addr netip.Addr) error {
-	// Reject zoned IPv6 addresses BEFORE Unmap()/Prefix.Contains because netip.Prefix.Contains
-	// unconditionally returns false for any zoned IP (e.g. fe80::1%eth0).
-	if addr.Zone() != "" {
-		return fmt.Errorf("%w: zoned IP %q", errSSRFBlocked, addr)
-	}
-	addr = addr.Unmap()
-	if !addr.IsValid() ||
-		addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
-		return fmt.Errorf("%w: non-public IP %s", errSSRFBlocked, addr)
-	}
-	for _, pfx := range blockedSSRFPrefixes {
-		if pfx.Contains(addr) {
-			return fmt.Errorf("%w: special-use IP %s in %s", errSSRFBlocked, addr, pfx)
-		}
-	}
-	return nil
-}
-
-func ssrfDialControl(_ string, address string, _ syscall.RawConn) error {
-	ap, err := netip.ParseAddrPort(address)
-	if err != nil {
-		return fmt.Errorf("%w: unparseable target %q", errSSRFBlocked, address)
-	}
-	return checkSSRFAddr(ap.Addr())
-}
-
-type dummyAddr string
-
-func (a dummyAddr) Network() string { return "tcp" }
-func (a dummyAddr) String() string  { return string(a) }
-
-// chanListener is an unbuffered net.Listener that hands off raw *tls.Conn connections from
-// hijacked HTTP CONNECT requests into a single shared internal *http.Server.
-type chanListener struct {
-	ch        chan net.Conn
-	done      chan struct{}
-	closeOnce sync.Once
-	addr      net.Addr
-}
-
-func newChanListener(addr net.Addr) *chanListener {
-	if addr == nil {
-		addr = dummyAddr("retrocache-mitm-internal")
-	}
-	return &chanListener{
-		ch:   make(chan net.Conn),
-		done: make(chan struct{}),
-		addr: addr,
-	}
-}
-
-func (l *chanListener) Accept() (net.Conn, error) {
-	select {
-	case <-l.done:
-		return nil, net.ErrClosed
-	default:
-	}
-	select {
-	case <-l.done:
-		return nil, net.ErrClosed
-	case c := <-l.ch:
-		return c, nil
-	}
-}
-
-func (l *chanListener) Enqueue(ctx context.Context, c net.Conn) error {
-	select {
-	case <-l.done:
-		return net.ErrClosed
-	default:
-	}
-	select {
-	case <-l.done:
-		return net.ErrClosed
-	case <-ctx.Done():
-		return ctx.Err()
-	case l.ch <- c:
-		return nil
-	}
-}
-
-func (l *chanListener) Close() error {
-	l.closeOnce.Do(func() { close(l.done) })
-	return nil
-}
-
-func (l *chanListener) Addr() net.Addr { return l.addr }
-
-// bufferedConn wraps a hijacked net.Conn, draining any pipelined bytes buffered in bufio.Reader,
-// forwarding CloseWrite(), and carrying expectedHost inside tls.Server so the outer *tls.Conn
-// remains unwrapped for Go's net/http native c.rwc.(*tls.Conn) handshake & r.TLS population.
-type bufferedConn struct {
-	net.Conn
-	r            *bufio.Reader
-	expectedHost string
-}
-
-func (b *bufferedConn) Read(p []byte) (int, error) {
-	if b.r != nil && b.r.Buffered() > 0 {
-		return b.r.Read(p)
-	}
-	return b.Conn.Read(p)
-}
-
-func (b *bufferedConn) CloseWrite() error {
-	if cw, ok := b.Conn.(interface{ CloseWrite() error }); ok {
-		return cw.CloseWrite()
-	}
-	return nil
-}
 
 // connectProxy implements Mode 1: explicit HTTP CONNECT proxy with allowlist-only TLS MITM
 // and optional SSRF-hardened raw port-443 passthrough.
@@ -260,6 +120,7 @@ func newConnectProxy(
 func (p *connectProxy) Start(errCh chan<- error) error {
 	ln, err := net.Listen("tcp", p.listenAddr)
 	if err != nil {
+		p.passthroughCancel()
 		return fmt.Errorf("bind MITM CONNECT listener on %q: %w", p.listenAddr, err)
 	}
 	p.outerLn = ln
@@ -268,22 +129,14 @@ func (p *connectProxy) Start(errCh chan<- error) error {
 	// Start internal MITM HTTP server first so it is ready to accept enqueued *tls.Conn immediately.
 	go func() {
 		defer p.chanLn.Close()
-		if err := p.mitmHTTPSrv.Serve(p.chanLn); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-			select {
-			case errCh <- fmt.Errorf("mitm internal HTTP server failed: %w", err):
-			default:
-			}
-		}
+		serveWithErrForward(errCh, "mitm internal HTTP server failed", func() error {
+			return p.mitmHTTPSrv.Serve(p.chanLn)
+		})
 	}()
 
-	go func() {
-		if err := p.connectHTTPSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-			select {
-			case errCh <- fmt.Errorf("mitm CONNECT proxy failed: %w", err):
-			default:
-			}
-		}
-	}()
+	go serveWithErrForward(errCh, "mitm CONNECT proxy failed", func() error {
+		return p.connectHTTPSrv.Serve(ln)
+	})
 
 	return nil
 }
@@ -314,14 +167,7 @@ func (p *connectProxy) BeginShutdown() {
 
 // ShutdownOuter drains the outer plaintext CONNECT server (forcing Close on timeout).
 func (p *connectProxy) ShutdownOuter(ctx context.Context) error {
-	if p.connectHTTPSrv == nil {
-		return nil
-	}
-	err := p.connectHTTPSrv.Shutdown(ctx)
-	if err != nil {
-		_ = p.connectHTTPSrv.Close()
-	}
-	return err
+	return shutdownHTTPServer(p.connectHTTPSrv, ctx)
 }
 
 // WaitPassthrough waits for all active raw passthrough goroutines to finish.
@@ -337,13 +183,7 @@ func (p *connectProxy) WaitHandoffs() {
 // ShutdownInner closes chanListener and drains the shared internal MITM TLS HTTP server (forcing Close on timeout).
 // Must ONLY be called after ShutdownOuter and WaitHandoffs have completed.
 func (p *connectProxy) ShutdownInner(ctx context.Context) error {
-	if p.mitmHTTPSrv == nil {
-		return nil
-	}
-	err := p.mitmHTTPSrv.Shutdown(ctx)
-	if err != nil {
-		_ = p.mitmHTTPSrv.Close()
-	}
+	err := shutdownHTTPServer(p.mitmHTTPSrv, ctx)
 	if p.chanLn != nil {
 		_ = p.chanLn.Close()
 	}
@@ -368,22 +208,16 @@ func (p *connectProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawAuthority := strings.TrimSpace(r.URL.Host)
-	host, port, err := net.SplitHostPort(rawAuthority)
-	if err != nil || host == "" || port == "" {
+	host, port, ok := parseHostPort(r.URL.Host, "", true)
+	if !ok {
 		http.Error(w, "invalid CONNECT target", http.StatusBadRequest)
-		return
-	}
-	portNum, perr := strconv.Atoi(port)
-	if perr != nil || portNum < 1 || portNum > 65535 {
-		http.Error(w, "invalid CONNECT port", http.StatusBadRequest)
 		return
 	}
 
 	// If Host header is present, require exact normalized (host, port) agreement with CONNECT target.
 	if rHostHeader := strings.TrimSpace(r.Host); rHostHeader != "" {
-		hh, hp, herr := net.SplitHostPort(rHostHeader)
-		if herr != nil || normalizeDomain(hh) != normalizeDomain(host) || hp != port {
+		hh, hp, hOK := parseHostPort(rHostHeader, "", true)
+		if !hOK || hh != host || hp != port {
 			http.Error(w, "CONNECT target and Host header mismatch", http.StatusBadRequest)
 			return
 		}
@@ -395,9 +229,8 @@ func (p *connectProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	normHost := normalizeDomain(host)
-	if p.ca.IsInterceptedHost(normHost) {
-		p.handleConnectIntercept(w, r, normHost)
+	if p.ca.IsInterceptedHost(host) {
+		p.handleConnectIntercept(w, r, host)
 		return
 	}
 
@@ -541,13 +374,13 @@ func (p *connectProxy) handlePlainHTTPProxy(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	urlHost, urlPort, ok := parseHTTPProxyHostPort(r.URL.Host)
-	if !ok || urlHost == "" {
+	urlHost, urlPort, ok := parseHostPort(r.URL.Host, "80", false)
+	if !ok {
 		http.Error(w, "invalid proxy target host", http.StatusBadRequest)
 		return
 	}
 	if rHostRaw := strings.TrimSpace(r.Host); rHostRaw != "" {
-		hHost, hPort, hOK := parseHTTPProxyHostPort(rHostRaw)
+		hHost, hPort, hOK := parseHostPort(rHostRaw, "80", false)
 		if !hOK || hHost != urlHost || hPort != urlPort {
 			http.Error(w, "request URL host and Host header mismatch", http.StatusBadRequest)
 			return
@@ -570,7 +403,7 @@ func (p *connectProxy) handlePlainHTTPProxy(w http.ResponseWriter, r *http.Reque
 	p.dispatcher.ServeHTTP(w, r2)
 }
 
-func parseHTTPProxyHostPort(raw string) (host, port string, ok bool) {
+func parseHostPort(raw, defaultPort string, requirePort bool) (host, port string, ok bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", "", false
@@ -586,14 +419,14 @@ func parseHTTPProxyHostPort(raw string) (host, port string, ok bool) {
 		}
 		return norm, strconv.Itoa(portNum), true
 	}
-	if strings.Contains(s, ":") {
+	if requirePort || strings.Contains(s, ":") {
 		return "", "", false
 	}
 	norm := normalizeDomain(s)
 	if norm == "" {
 		return "", "", false
 	}
-	return norm, "80", true
+	return norm, defaultPort, true
 }
 
 func writeConnectEstablished(conn net.Conn) error {
@@ -609,15 +442,8 @@ func writeConnectEstablished(conn net.Conn) error {
 
 func relayBidirectional(a, b net.Conn, idleTimeout time.Duration) {
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		copyWithIdleDeadline(b, a, idleTimeout)
-	}()
-	go func() {
-		defer wg.Done()
-		copyWithIdleDeadline(a, b, idleTimeout)
-	}()
+	wg.Go(func() { copyWithIdleDeadline(b, a, idleTimeout) })
+	wg.Go(func() { copyWithIdleDeadline(a, b, idleTimeout) })
 	wg.Wait()
 }
 

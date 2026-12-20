@@ -39,7 +39,7 @@ type GameDetailResponse struct {
 }
 
 type batchLookupRequest struct {
-	Fetch bool             `json:"fetch"`
+	Fetch bool              `json:"fetch"`
 	Items []batchLookupItem `json:"items"`
 }
 
@@ -66,20 +66,12 @@ type batchLookupResponse struct {
 	Results []batchLookupResult `json:"results"`
 }
 
-type searchResponse struct {
-	Items   []storage.Game `json:"items"`
-	Limit   int            `json:"limit"`
-	Offset  int            `json:"offset"`
-	Total   int64          `json:"total"`
-	HasMore bool           `json:"has_more"`
-}
-
-type searchResponseWithMedia struct {
-	Items   []GameDetailResponse `json:"items"`
-	Limit   int                  `json:"limit"`
-	Offset  int                  `json:"offset"`
-	Total   int64                `json:"total"`
-	HasMore bool                 `json:"has_more"`
+type paginatedResponse[T any] struct {
+	Items   []T   `json:"items"`
+	Limit   int   `json:"limit"`
+	Offset  int   `json:"offset"`
+	Total   int64 `json:"total"`
+	HasMore bool  `json:"has_more"`
 }
 
 type gameJumpResponse struct {
@@ -96,19 +88,11 @@ func (s *Server) handleGameLookup(w http.ResponseWriter, r *http.Request) {
 		MD5:                   q.Get("md5"),
 		SHA1:                  q.Get("sha1"),
 		RomFilename:           firstNonEmpty(q.Get("filename"), q.Get("romnom")),
+		RomSize:               parsePositiveInt64(q.Get("size"), q.Get("romtaille")),
+		ScreenScraperID:       parsePositiveInt64(q.Get("screenscraper_id"), q.Get("jeuid")),
+		IGDBID:                parsePositiveInt64(q.Get("igdb_id")),
+		SteamGridDBID:         parsePositiveInt64(q.Get("steamgriddb_id")),
 		AllowFilenameFallback: parseBoolDefault(q.Get("allow_filename_fallback"), false),
-	}
-	if sz, err := strconv.ParseInt(firstNonEmpty(q.Get("size"), q.Get("romtaille")), 10, 64); err == nil && sz > 0 {
-		lq.RomSize = sz
-	}
-	if ssID, err := strconv.ParseInt(firstNonEmpty(q.Get("screenscraper_id"), q.Get("jeuid")), 10, 64); err == nil && ssID > 0 {
-		lq.ScreenScraperID = ssID
-	}
-	if igdbID, err := strconv.ParseInt(q.Get("igdb_id"), 10, 64); err == nil && igdbID > 0 {
-		lq.IGDBID = igdbID
-	}
-	if sgdbID, err := strconv.ParseInt(q.Get("steamgriddb_id"), 10, 64); err == nil && sgdbID > 0 {
-		lq.SteamGridDBID = sgdbID
 	}
 
 	if lq.ScreenScraperID == 0 && lq.IGDBID == 0 && lq.SteamGridDBID == 0 && lq.CRC32 == "" && lq.MD5 == "" && lq.SHA1 == "" && lq.RomFilename == "" {
@@ -139,7 +123,7 @@ func (s *Server) handleGameLookup(w http.ResponseWriter, r *http.Request) {
 
 	detail, err := s.buildGameDetail(r, game)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		s.writeInternalError(w, r, "storage_error", "internal storage error", err)
 		return
 	}
 	w.Header().Set("X-RetroCache", cacheStatus)
@@ -201,7 +185,7 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 	if len(validQueries) > 0 {
 		lookedUp, err := s.store.LookupGamesBatch(r.Context(), validQueries)
 		if err != nil {
-			writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+			s.writeInternalError(w, r, "storage_error", "internal storage error", err)
 			return
 		}
 		for j, idx := range validIndices {
@@ -221,7 +205,7 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 		var merr error
 		mediaByGame, merr = s.cas.ListGameMediaBatch(r.Context(), hitIDs)
 		if merr != nil {
-			writeAPIError(w, http.StatusInternalServerError, "storage_error", merr.Error(), 0)
+			s.writeInternalError(w, r, "storage_error", "internal storage error", merr)
 			return
 		}
 	}
@@ -272,9 +256,10 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 			if fetched != nil {
 				detail, derr := s.buildGameDetail(r, fetched)
 				if derr != nil {
+					s.logger.Error("batch lookup detail error", "game_id", fetched.ID, "error", derr)
 					results[i] = batchLookupResult{
 						Status: "error",
-						Error:  &APIErrorBody{Code: "storage_error", Message: logging.RedactString(derr.Error())},
+						Error:  &APIErrorBody{Code: "storage_error", Message: "internal storage error"},
 					}
 					continue
 				}
@@ -321,39 +306,36 @@ func (s *Server) parseGameListFilter(w http.ResponseWriter, r *http.Request) (st
 	}, true
 }
 
-func (s *Server) handleListGames(w http.ResponseWriter, r *http.Request) {
-	filter, ok := s.parseGameListFilter(w, r)
-	if !ok {
-		return
-	}
-	q := r.URL.Query()
-
-	limit := 25
+func parsePagination(q url.Values) (limit, offset int) {
+	limit = 25
 	if lStr := q.Get("limit"); lStr != "" {
 		if n, err := strconv.Atoi(lStr); err == nil {
 			limit = n
 		}
 	}
-	if limit < 1 {
-		limit = 1
-	}
-	if limit > 200 {
-		limit = 200
-	}
+	limit = max(1, min(limit, 200))
 
-	offset := 0
 	if oStr := q.Get("offset"); oStr != "" {
 		if n, err := strconv.Atoi(oStr); err == nil && n >= 0 {
 			offset = n
 		}
 	}
+	return limit, offset
+}
+
+func (s *Server) handleListGames(w http.ResponseWriter, r *http.Request) {
+	filter, ok := s.parseGameListFilter(w, r)
+	if !ok {
+		return
+	}
+	limit, offset := parsePagination(r.URL.Query())
 
 	items, total, hasMore, err := s.store.ListGamesFilteredWithTotal(r.Context(), filter, limit, offset)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		s.writeInternalError(w, r, "storage_error", "internal storage error", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, searchResponse{
+	writeJSON(w, http.StatusOK, paginatedResponse[storage.Game]{
 		Items:   items,
 		Limit:   limit,
 		Offset:  offset,
@@ -374,7 +356,7 @@ func (s *Server) handleGameJump(w http.ResponseWriter, r *http.Request) {
 	}
 	offset, total, err := s.store.FindLetterOffsetFiltered(r.Context(), letter, filter)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		s.writeInternalError(w, r, "storage_error", "internal storage error", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, gameJumpResponse{
@@ -396,30 +378,11 @@ func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
-	limit := 25
-	if lStr := q.Get("limit"); lStr != "" {
-		if n, err := strconv.Atoi(lStr); err == nil {
-			limit = n
-		}
-	}
-	if limit < 1 {
-		limit = 1
-	}
-	if limit > 200 {
-		limit = 200
-	}
-
-	offset := 0
-	if oStr := q.Get("offset"); oStr != "" {
-		if n, err := strconv.Atoi(oStr); err == nil && n >= 0 {
-			offset = n
-		}
-	}
+	limit, offset := parsePagination(q)
 
 	items, total, hasMore, err := s.store.SearchGamesFilteredWithTotal(r.Context(), queryStr, filter, limit, offset)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "search_error", err.Error(), 0)
+		s.writeInternalError(w, r, "search_error", "search failed", err)
 		return
 	}
 
@@ -430,7 +393,7 @@ func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 		}
 		mediaByGame, err := s.cas.ListGameMediaBatch(r.Context(), ids)
 		if err != nil {
-			writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+			s.writeInternalError(w, r, "storage_error", "internal storage error", err)
 			return
 		}
 		enriched := make([]GameDetailResponse, len(items))
@@ -441,7 +404,7 @@ func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 				Media: buildMediaSummaries(g.ID, mediaByGame[g.ID]),
 			}
 		}
-		writeJSON(w, http.StatusOK, searchResponseWithMedia{
+		writeJSON(w, http.StatusOK, paginatedResponse[GameDetailResponse]{
 			Items:   enriched,
 			Limit:   limit,
 			Offset:  offset,
@@ -451,7 +414,7 @@ func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, searchResponse{
+	writeJSON(w, http.StatusOK, paginatedResponse[storage.Game]{
 		Items:   items,
 		Limit:   limit,
 		Offset:  offset,
@@ -460,26 +423,33 @@ func (s *Server) handleGameSearch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleGetGame(w http.ResponseWriter, r *http.Request) {
+func (s *Server) loadGameFromPath(w http.ResponseWriter, r *http.Request) (*storage.Game, bool) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeAPIError(w, http.StatusBadRequest, "invalid_id", "game id must be a positive integer", 0)
-		return
+		return nil, false
 	}
 
 	game, err := s.store.GetGameByID(r.Context(), id)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
-		return
+		s.writeInternalError(w, r, "storage_error", "internal storage error", err)
+		return nil, false
 	}
 	if game == nil {
 		writeAPIError(w, http.StatusNotFound, "not_found", "game not found", 0)
+		return nil, false
+	}
+	return game, true
+}
+
+func (s *Server) handleGetGame(w http.ResponseWriter, r *http.Request) {
+	game, ok := s.loadGameFromPath(w, r)
+	if !ok {
 		return
 	}
-
 	detail, err := s.buildGameDetail(r, game)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		s.writeInternalError(w, r, "storage_error", "internal storage error", err)
 		return
 	}
 	w.Header().Set("X-RetroCache", "HIT")
@@ -487,24 +457,13 @@ func (s *Server) handleGetGame(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetGameMedia(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id <= 0 {
-		writeAPIError(w, http.StatusBadRequest, "invalid_id", "game id must be a positive integer", 0)
-		return
-	}
 	mediaType := strings.TrimSpace(r.PathValue("type"))
 	if mediaType == "" || strings.Contains(mediaType, "/") || strings.Contains(mediaType, "..") {
 		writeAPIError(w, http.StatusBadRequest, "invalid_media_type", "invalid media type", 0)
 		return
 	}
-
-	game, err := s.store.GetGameByID(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
-		return
-	}
-	if game == nil {
-		writeAPIError(w, http.StatusNotFound, "not_found", "game not found", 0)
+	game, ok := s.loadGameFromPath(w, r)
+	if !ok {
 		return
 	}
 
@@ -518,7 +477,7 @@ func (s *Server) handleGetGameMedia(w http.ResponseWriter, r *http.Request) {
 
 func splitCSVParam(raw string) []string {
 	var out []string
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		if s := strings.TrimSpace(part); s != "" {
 			out = append(out, s)
 		}
@@ -574,11 +533,18 @@ func buildMediaSummaries(gameID int64, assets []storage.MediaAsset) []GameMediaS
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
 		}
 	}
 	return ""
+}
+
+func parsePositiveInt64(vals ...string) int64 {
+	if n, err := strconv.ParseInt(firstNonEmpty(vals...), 10, 64); err == nil && n > 0 {
+		return n
+	}
+	return 0
 }
 
 func parseBoolDefault(raw string, def bool) bool {

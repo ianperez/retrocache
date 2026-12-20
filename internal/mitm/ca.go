@@ -15,10 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/big"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,11 @@ const (
 	caValidityDuration   = 10 * 365 * 24 * time.Hour // 10 years
 	leafValidityDuration = 30 * 24 * time.Hour       // 30 days
 	leafRenewWindow      = 24 * time.Hour            // Renew cached leaf when <24h left
+)
+
+var (
+	bigOne      = big.NewInt(1)
+	serialLimit = new(big.Int).Sub(new(big.Int).Lsh(bigOne, 127), bigOne) // 2^127 - 1
 )
 
 // CA manages the local RetroCache Root CA and mints short-lived ECDSA P-256 leaf certificates
@@ -55,46 +61,46 @@ type CA struct {
 	sf     singleflight.Group
 }
 
-// LoadCA loads an existing Root CA from caDir strictly read-only (never generating files).
-func LoadCA(caDir string, interceptDomains []string, logger *slog.Logger) (*CA, error) {
+func prepareCAPaths(caDir string, logger *slog.Logger) (dir, certPath, keyPath string, log *slog.Logger, err error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	dir := strings.TrimSpace(caDir)
+	dir = strings.TrimSpace(caDir)
 	if dir == "" {
-		return nil, fmt.Errorf("mitm.ca_dir must not be empty")
+		return "", "", "", nil, fmt.Errorf("mitm.ca_dir must not be empty")
 	}
-	certPath := filepath.Join(dir, CertFilename)
-	keyPath := filepath.Join(dir, KeyFilename)
+	return dir, filepath.Join(dir, CertFilename), filepath.Join(dir, KeyFilename), logger, nil
+}
+
+// LoadCA loads an existing Root CA from caDir strictly read-only (never generating files).
+func LoadCA(caDir string, interceptDomains []string, logger *slog.Logger) (*CA, error) {
+	_, certPath, keyPath, logger, err := prepareCAPaths(caDir, logger)
+	if err != nil {
+		return nil, err
+	}
 	return loadExistingCA(certPath, keyPath, interceptDomains, logger, time.Now)
 }
 
 // LoadOrCreateCA loads an existing Root CA from caDir, or atomically generates a new ECDSA P-256
 // Root CA if neither cert nor key exists. Fails fast if only one file exists (never clobbering partial state).
 func LoadOrCreateCA(caDir string, interceptDomains []string, logger *slog.Logger) (*CA, error) {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	dir := strings.TrimSpace(caDir)
-	if dir == "" {
-		return nil, fmt.Errorf("mitm.ca_dir must not be empty")
+	dir, certPath, keyPath, logger, err := prepareCAPaths(caDir, logger)
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create mitm ca_dir %q: %w", dir, err)
 	}
-
-	certPath := filepath.Join(dir, CertFilename)
-	keyPath := filepath.Join(dir, KeyFilename)
 
 	_, certErr := os.Stat(certPath)
 	_, keyErr := os.Stat(keyPath)
 	certExists := certErr == nil
 	keyExists := keyErr == nil
 
-	if certErr != nil && !os.IsNotExist(certErr) {
+	if certErr != nil && !errors.Is(certErr, os.ErrNotExist) {
 		return nil, fmt.Errorf("stat CA certificate %q: %w", certPath, certErr)
 	}
-	if keyErr != nil && !os.IsNotExist(keyErr) {
+	if keyErr != nil && !errors.Is(keyErr, os.ErrNotExist) {
 		return nil, fmt.Errorf("stat CA private key %q: %w", keyPath, keyErr)
 	}
 
@@ -123,24 +129,22 @@ func loadExistingCA(certPath, keyPath string, interceptDomains []string, logger 
 			"path", keyPath, "mode", fmt.Sprintf("%04o", info.Mode().Perm()))
 	}
 
-	certBlock, _ := pem.Decode(certPEM)
-	if certBlock == nil || certBlock.Type != "CERTIFICATE" {
-		return nil, fmt.Errorf("invalid PEM certificate in %q", certPath)
-	}
-	cert, err := x509.ParseCertificate(certBlock.Bytes)
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return nil, fmt.Errorf("parse CA certificate %q: %w", certPath, err)
+		return nil, fmt.Errorf("load CA cert/key pair (%q, %q): %w", certPath, keyPath, err)
+	}
+	signer, ok := pair.PrivateKey.(crypto.Signer)
+	if !ok {
+		return nil, fmt.Errorf("CA private key %q does not implement crypto.Signer (%T)", keyPath, pair.PrivateKey)
+	}
+	cert := pair.Leaf
+	if cert == nil {
+		cert, err = x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("parse CA certificate %q: %w", certPath, err)
+		}
 	}
 
-	signer, err := parsePrivateKeySigner(keyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("parse CA private key %q: %w", keyPath, err)
-	}
-
-	// Verify keypair match via standard tls.X509KeyPair.
-	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
-		return nil, fmt.Errorf("CA cert/key mismatch: %w", err)
-	}
 	if !cert.BasicConstraintsValid || !cert.IsCA {
 		return nil, fmt.Errorf("certificate in %q is not a valid CA (BasicConstraintsValid=%v IsCA=%v)", certPath, cert.BasicConstraintsValid, cert.IsCA)
 	}
@@ -277,12 +281,7 @@ func (c *CA) NotAfter() time.Time { return c.cert.NotAfter.UTC() }
 
 // InterceptDomains returns a sorted slice of normalized allowlisted hostnames.
 func (c *CA) InterceptDomains() []string {
-	out := make([]string, 0, len(c.interceptDomains))
-	for d := range c.interceptDomains {
-		out = append(out, d)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(c.interceptDomains))
 }
 
 // IsInterceptedHost reports whether host (after lowercasing and trimming trailing '.') is in the allowlist.
@@ -450,12 +449,11 @@ func (c *CA) mintLeafCert(host string, now time.Time) (*tls.Certificate, error) 
 
 func randomSerialNumber() (*big.Int, error) {
 	// Strictly positive 127-bit serial in [1, 2^127-1].
-	limit := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 127), big.NewInt(1))
-	n, err := rand.Int(rand.Reader, limit)
+	n, err := rand.Int(rand.Reader, serialLimit)
 	if err != nil {
 		return nil, err
 	}
-	return n.Add(n, big.NewInt(1)), nil
+	return n.Add(n, bigOne), nil
 }
 
 func computeSubjectKeyID(pub crypto.PublicKey) ([]byte, error) {
@@ -466,26 +464,6 @@ func computeSubjectKeyID(pub crypto.PublicKey) ([]byte, error) {
 	}
 	sum := sha256.Sum256(spki)
 	return sum[:20], nil
-}
-
-func parsePrivateKeySigner(keyPEM []byte) (crypto.Signer, error) {
-	block, _ := pem.Decode(keyPEM)
-	if block == nil {
-		return nil, errors.New("no PEM block found")
-	}
-	if k, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
-		if s, ok := k.(crypto.Signer); ok {
-			return s, nil
-		}
-		return nil, fmt.Errorf("unsupported PKCS#8 key type %T", k)
-	}
-	if k, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
-		return k, nil
-	}
-	if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
-		return k, nil
-	}
-	return nil, errors.New("unsupported private key format (expected PKCS#8, SEC1 EC, or PKCS#1 RSA)")
 }
 
 func writeAtomicFile(dir, dstPath string, data []byte, mode os.FileMode) error {

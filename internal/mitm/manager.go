@@ -207,26 +207,12 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		// Step 2: Concurrently drain outer CONNECT server, DNS-TLS server, passthroughs, and handoffs.
 		var wg sync.WaitGroup
 		if m.connectProxy != nil {
-			wg.Add(3)
-			go func() {
-				defer wg.Done()
-				addErr(m.connectProxy.ShutdownOuter(ctx))
-			}()
-			go func() {
-				defer wg.Done()
-				m.connectProxy.WaitPassthrough()
-			}()
-			go func() {
-				defer wg.Done()
-				m.connectProxy.WaitHandoffs()
-			}()
+			wg.Go(func() { addErr(m.connectProxy.ShutdownOuter(ctx)) })
+			wg.Go(m.connectProxy.WaitPassthrough)
+			wg.Go(m.connectProxy.WaitHandoffs)
 		}
 		if m.dnsTLS != nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				addErr(m.dnsTLS.Shutdown(ctx))
-			}()
+			wg.Go(func() { addErr(m.dnsTLS.Shutdown(ctx)) })
 		}
 		wg.Wait()
 

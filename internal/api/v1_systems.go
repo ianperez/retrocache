@@ -13,7 +13,7 @@ type systemsResponse struct {
 func (s *Server) handleListSystems(w http.ResponseWriter, r *http.Request) {
 	list, err := s.store.ListSystems(r.Context())
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "storage_error", err.Error(), 0)
+		s.writeInternalError(w, r, "storage_error", "internal storage error", err)
 		return
 	}
 	if list == nil {

@@ -41,14 +41,9 @@ func (s *dnsTLSServer) Start(errCh chan<- error) error {
 		return fmt.Errorf("bind MITM DNS-TLS listener on %q: %w", s.listenAddr, err)
 	}
 	s.ln = ln
-	go func() {
-		if err := s.httpSrv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-			select {
-			case errCh <- fmt.Errorf("mitm DNS-TLS server failed: %w", err):
-			default:
-			}
-		}
-	}()
+	go serveWithErrForward(errCh, "mitm DNS-TLS server failed", func() error {
+		return s.httpSrv.ServeTLS(ln, "", "")
+	})
 	return nil
 }
 
@@ -62,12 +57,25 @@ func (s *dnsTLSServer) Addr() string {
 
 // Shutdown gracefully drains the DNS-TLS HTTP server, forcing Close if ctx expires.
 func (s *dnsTLSServer) Shutdown(ctx context.Context) error {
-	if s.httpSrv == nil {
+	return shutdownHTTPServer(s.httpSrv, ctx)
+}
+
+func serveWithErrForward(errCh chan<- error, label string, serveFn func() error) {
+	if err := serveFn(); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+		select {
+		case errCh <- fmt.Errorf("%s: %w", label, err):
+		default:
+		}
+	}
+}
+
+func shutdownHTTPServer(srv *http.Server, ctx context.Context) error {
+	if srv == nil {
 		return nil
 	}
-	err := s.httpSrv.Shutdown(ctx)
+	err := srv.Shutdown(ctx)
 	if err != nil {
-		_ = s.httpSrv.Close()
+		_ = srv.Close()
 	}
 	return err
 }

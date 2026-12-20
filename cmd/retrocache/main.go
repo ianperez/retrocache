@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -48,37 +48,41 @@ func main() {
 	serveCmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Start the RetroCache HTTP proxy and unified REST API server",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return runServe(configPath)
-		},
+		RunE:  func(_ *cobra.Command, _ []string) error { return runServe(configPath) },
 	}
-
 	statsCmd := &cobra.Command{
 		Use:   "stats",
 		Short: "Print local database and media cache statistics",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return runStats(configPath)
-		},
+		RunE:  func(cmd *cobra.Command, _ []string) error { return runStats(cmd.Context(), configPath) },
 	}
-
 	versionCmd := &cobra.Command{
 		Use:   "version",
 		Short: "Print RetroCache version",
-		Run: func(_ *cobra.Command, _ []string) {
-			fmt.Printf("retrocache %s\n", version)
-		},
+		Run:   func(_ *cobra.Command, _ []string) { fmt.Printf("retrocache %s\n", version) },
 	}
-
 	healthcheckCmd := &cobra.Command{
 		Use:          "healthcheck",
 		Short:        "Probe the running RetroCache server's /v1/health endpoint (for Docker HEALTHCHECK)",
 		SilenceUsage: true,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return runHealthcheck(configPath)
-		},
+		RunE:         func(_ *cobra.Command, _ []string) error { return runHealthcheck(configPath) },
 	}
 
-	// --- import command group ---
+	rootCmd.AddCommand(
+		serveCmd,
+		statsCmd,
+		newImportCmd(&configPath),
+		newSnapshotCmd(&configPath),
+		newPrewarmCmd(&configPath),
+		newCACmd(&configPath),
+		healthcheckCmd,
+		versionCmd,
+	)
+	if err := rootCmd.Execute(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func newImportCmd(configPath *string) *cobra.Command {
 	importCmd := &cobra.Command{
 		Use:   "import",
 		Short: "Pre-warm RetroCache from open databases or local scraper libraries",
@@ -94,7 +98,7 @@ func main() {
 		Use:   "libretro",
 		Short: "Import ClrMamePro/Logiqx XML .dat, .zip DAT archives, or RetroArch .rdb files",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runImportLibretro(cmd.Context(), configPath, prewarm.LibretroOptions{
+			return runImportLibretro(cmd.Context(), *configPath, prewarm.LibretroOptions{
 				Path:               lrPath,
 				SystemSlug:         lrSystem,
 				BatchSize:          lrBatch,
@@ -118,7 +122,7 @@ func main() {
 		Use:   "launchbox",
 		Short: "Import LaunchBox Metadata.zip or Metadata.xml",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runImportLaunchBox(cmd.Context(), configPath, prewarm.LaunchBoxOptions{
+			return runImportLaunchBox(cmd.Context(), *configPath, prewarm.LaunchBoxOptions{
 				FilePath:      lbFile,
 				Download:      lbDownload,
 				SystemsFilter: splitCSV(lbSystems),
@@ -150,7 +154,7 @@ ES-DE gamelist.xml does not record its upstream scraping source and may contain 
 region-tagged titles, or incomplete/stale scrapes. Pass --import-metadata to include text metadata
 as a low-priority fallback (rank 55 < LaunchBox 70).`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runImportESDE(cmd.Context(), configPath, prewarm.ESDEOptions{
+			return runImportESDE(cmd.Context(), *configPath, prewarm.ESDEOptions{
 				ESDEDir:        esdeDir,
 				RomsDir:        esdeRomsDir,
 				SystemSlug:     esdeSystem,
@@ -171,8 +175,10 @@ as a low-priority fallback (rank 55 < LaunchBox 70).`,
 	_ = importESDECmd.MarkFlagRequired("esde-dir")
 
 	importCmd.AddCommand(importLibretroCmd, importLaunchBoxCmd, importESDECmd)
+	return importCmd
+}
 
-	// --- snapshot command group ---
+func newSnapshotCmd(configPath *string) *cobra.Command {
 	snapshotCmd := &cobra.Command{
 		Use:   "snapshot",
 		Short: "Export and import portable, credential-free .tar.zst cache snapshots",
@@ -189,7 +195,7 @@ as a low-priority fallback (rank 55 < LaunchBox 70).`,
 		Use:   "export",
 		Short: "Export a portable .tar.zst snapshot (excludes restricted third-party API providers by default)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runSnapshotExport(cmd.Context(), configPath, prewarm.SnapshotExportOptions{
+			return runSnapshotExport(cmd.Context(), *configPath, prewarm.SnapshotExportOptions{
 				OutputPath:        snapOut,
 				RetroCacheVersion: version,
 				MetadataOnly:      snapMetaOnly,
@@ -212,7 +218,7 @@ as a low-priority fallback (rank 55 < LaunchBox 70).`,
 		Use:   "import",
 		Short: "Import and merge a portable .tar.zst snapshot into the local cache",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runSnapshotImport(cmd.Context(), configPath, prewarm.SnapshotImportOptions{
+			return runSnapshotImport(cmd.Context(), *configPath, prewarm.SnapshotImportOptions{
 				InputPath: snapIn,
 			})
 		},
@@ -221,8 +227,10 @@ as a low-priority fallback (rank 55 < LaunchBox 70).`,
 	_ = snapshotImportCmd.MarkFlagRequired("input")
 
 	snapshotCmd.AddCommand(snapshotExportCmd, snapshotImportCmd)
+	return snapshotCmd
+}
 
-	// --- prewarm trickle command ---
+func newPrewarmCmd(configPath *string) *cobra.Command {
 	var (
 		pwRomsDir   string
 		pwDAT       string
@@ -250,7 +258,7 @@ as a low-priority fallback (rank 55 < LaunchBox 70).`,
 			case pwMissingDB:
 				mode = "missing_db"
 			}
-			return runPrewarm(cmd.Context(), configPath, prewarm.TrickleRequest{
+			return runPrewarm(cmd.Context(), *configPath, prewarm.TrickleRequest{
 				Mode:         mode,
 				Provider:     pwProvider,
 				Path:         targetPath,
@@ -271,8 +279,10 @@ as a low-priority fallback (rank 55 < LaunchBox 70).`,
 	prewarmCmd.Flags().BoolVar(&pwDaemon, "daemon", false, "Sleep until midnight CET/CEST quota reset and resume automatically")
 	prewarmCmd.Flags().IntVar(&pwLimit, "limit", 0, "Maximum number of games to process (0 = default)")
 	prewarmCmd.Flags().Int64Var(&pwMaxHash, "max-hash-bytes", prewarm.DefaultMaxHashBytes, "Skip full hashing for ROMs larger than N bytes")
+	return prewarmCmd
+}
 
-	// --- ca command group (MITM Root CA management, config-only without opening SQLite) ---
+func newCACmd(configPath *string) *cobra.Command {
 	caCmd := &cobra.Command{
 		Use:   "ca",
 		Short: "Manage the local MITM Root CA certificate (init, export, info)",
@@ -281,34 +291,25 @@ as a low-priority fallback (rank 55 < LaunchBox 70).`,
 	caInitCmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize (or load existing) MITM Root CA in mitm.ca_dir",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return runCAInit(configPath)
-		},
+		RunE:  func(_ *cobra.Command, _ []string) error { return runCAInit(*configPath) },
 	}
 
 	var caExportOut string
 	caExportCmd := &cobra.Command{
 		Use:   "export",
 		Short: "Export the public MITM Root CA certificate PEM (read-only)",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return runCAExport(configPath, caExportOut)
-		},
+		RunE:  func(_ *cobra.Command, _ []string) error { return runCAExport(*configPath, caExportOut) },
 	}
 	caExportCmd.Flags().StringVarP(&caExportOut, "output", "o", "", "Output PEM file path (default: stdout)")
 
 	caInfoCmd := &cobra.Command{
 		Use:   "info",
 		Short: "Display MITM Root CA subject, fingerprint, validity, and paths (read-only)",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return runCAInfo(configPath)
-		},
+		RunE:  func(_ *cobra.Command, _ []string) error { return runCAInfo(*configPath) },
 	}
-	caCmd.AddCommand(caInitCmd, caExportCmd, caInfoCmd)
 
-	rootCmd.AddCommand(serveCmd, statsCmd, importCmd, snapshotCmd, prewarmCmd, caCmd, healthcheckCmd, versionCmd)
-	if err := rootCmd.Execute(); err != nil {
-		os.Exit(1)
-	}
+	caCmd.AddCommand(caInitCmd, caExportCmd, caInfoCmd)
+	return caCmd
 }
 
 func resolveConfigPath(flagVal string) string {
@@ -491,15 +492,10 @@ func runServe(configPath string) error {
 
 	// Start background maintenance goroutines (hit flusher + periodic expired cleanup & LRU sweep).
 	var bgWG sync.WaitGroup
-	bgWG.Add(1)
-	go func() {
-		defer bgWG.Done()
+	bgWG.Go(func() {
 		flusher.RunPeriodic(rootCtx, cfg.Storage.HitFlushInterval.Duration)
-	}()
-
-	bgWG.Add(1)
-	go func() {
-		defer bgWG.Done()
+	})
+	bgWG.Go(func() {
 		interval := cfg.Storage.CleanupInterval.Duration
 		if interval <= 0 {
 			interval = 15 * time.Minute
@@ -523,7 +519,7 @@ func runServe(configPath string) error {
 				}
 			}
 		}
-	}()
+	})
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -536,6 +532,7 @@ func runServe(configPath string) error {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	var serveErr error
 	select {
@@ -552,21 +549,17 @@ func runServe(configPath string) error {
 	// 1. Drain HTTP server and optional MITM listeners concurrently sharing the 15s budget
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 15*time.Second)
 	var srvWG sync.WaitGroup
-	srvWG.Add(1)
-	go func() {
-		defer srvWG.Done()
+	srvWG.Go(func() {
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			logger.Warn("http server shutdown error", "error", err)
 		}
-	}()
+	})
 	if mitmMgr != nil {
-		srvWG.Add(1)
-		go func() {
-			defer srvWG.Done()
+		srvWG.Go(func() {
 			if err := mitmMgr.Shutdown(shutdownCtx); err != nil {
 				logger.Warn("mitm server shutdown error", "error", err)
 			}
-		}()
+		})
 	}
 	srvWG.Wait()
 	cancelShutdown()
@@ -587,33 +580,45 @@ func runServe(configPath string) error {
 	return serveErr
 }
 
-func runCAInit(configPath string) error {
+func loadCLICA(configPath string, create bool) (*config.Config, *mitm.CA, error) {
 	cfg, err := config.Load(resolveConfigPath(configPath))
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	logger := logging.New(cfg.Server.LogFormat, cfg.Server.LogLevel, os.Stderr)
-	ca, err := mitm.LoadOrCreateCA(cfg.MITM.CADir, cfg.MITM.InterceptDomains, logger)
-	if err != nil {
-		return err
+	var ca *mitm.CA
+	if create {
+		ca, err = mitm.LoadOrCreateCA(cfg.MITM.CADir, cfg.MITM.InterceptDomains, logger)
+	} else {
+		ca, err = mitm.LoadCA(cfg.MITM.CADir, cfg.MITM.InterceptDomains, logger)
 	}
-	return printJSON(map[string]any{
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, ca, nil
+}
+
+func caInfoMap(ca *mitm.CA) map[string]any {
+	return map[string]any{
 		"subject":            ca.Subject(),
 		"fingerprint_sha256": ca.FingerprintSHA256(),
 		"not_before":         ca.NotBefore().Format(time.RFC3339),
 		"not_after":          ca.NotAfter().Format(time.RFC3339),
 		"cert_path":          ca.CertPath(),
 		"key_path":           ca.KeyPath(),
-	})
+	}
 }
 
-func runCAExport(configPath, outputPath string) error {
-	cfg, err := config.Load(resolveConfigPath(configPath))
+func runCAInit(configPath string) error {
+	_, ca, err := loadCLICA(configPath, true)
 	if err != nil {
 		return err
 	}
-	logger := logging.New(cfg.Server.LogFormat, cfg.Server.LogLevel, os.Stderr)
-	ca, err := mitm.LoadCA(cfg.MITM.CADir, cfg.MITM.InterceptDomains, logger)
+	return printJSON(caInfoMap(ca))
+}
+
+func runCAExport(configPath, outputPath string) error {
+	_, ca, err := loadCLICA(configPath, false)
 	if err != nil {
 		return err
 	}
@@ -626,25 +631,14 @@ func runCAExport(configPath, outputPath string) error {
 }
 
 func runCAInfo(configPath string) error {
-	cfg, err := config.Load(resolveConfigPath(configPath))
+	cfg, ca, err := loadCLICA(configPath, false)
 	if err != nil {
 		return err
 	}
-	logger := logging.New(cfg.Server.LogFormat, cfg.Server.LogLevel, os.Stderr)
-	ca, err := mitm.LoadCA(cfg.MITM.CADir, cfg.MITM.InterceptDomains, logger)
-	if err != nil {
-		return err
-	}
-	return printJSON(map[string]any{
-		"mitm_enabled":       cfg.MITM.Enabled,
-		"subject":            ca.Subject(),
-		"fingerprint_sha256": ca.FingerprintSHA256(),
-		"not_before":         ca.NotBefore().Format(time.RFC3339),
-		"not_after":          ca.NotAfter().Format(time.RFC3339),
-		"cert_path":          ca.CertPath(),
-		"key_path":           ca.KeyPath(),
-		"intercept_domains":  ca.InterceptDomains(),
-	})
+	info := caInfoMap(ca)
+	info["mitm_enabled"] = cfg.MITM.Enabled
+	info["intercept_domains"] = ca.InterceptDomains()
+	return printJSON(info)
 }
 
 func runHealthcheck(configPath string) error {
@@ -686,17 +680,8 @@ func healthcheckURL(listenAddr string) (string, error) {
 	return "http://" + net.JoinHostPort(host, port) + "/v1/health", nil
 }
 
-func runStats(configPath string) error {
-	cfg, err := config.Load(resolveConfigPath(configPath))
-	if err != nil {
-		return err
-	}
-	systems, err := config.LoadEmbeddedSystems()
-	if err != nil {
-		return err
-	}
-	ctx := context.Background()
-	store, err := storage.Open(ctx, cfg.Storage.DBPath, systems)
+func runStats(ctx context.Context, configPath string) error {
+	_, _, store, _, _, err := openCLIEnv(ctx, configPath, false)
 	if err != nil {
 		return err
 	}
@@ -710,12 +695,11 @@ func runStats(configPath string) error {
 }
 
 func runImportLibretro(ctx context.Context, configPath string, opts prewarm.LibretroOptions) error {
-	cfg, systems, store, _, logger, err := openCLIEnv(ctx, configPath, false)
+	_, systems, store, _, logger, err := openCLIEnv(ctx, configPath, false)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	_ = cfg
 
 	stats, err := prewarm.ImportLibretro(ctx, store, systems, opts, logger)
 	if err != nil {
@@ -838,7 +822,7 @@ func openCLIEnv(ctx context.Context, configPath string, withCAS bool) (*config.C
 
 func splitCSV(raw string) []string {
 	var out []string
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		if s := strings.TrimSpace(part); s != "" {
 			out = append(out, s)
 		}

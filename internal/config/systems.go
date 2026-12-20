@@ -3,6 +3,7 @@ package config
 import (
 	_ "embed"
 	"fmt"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -99,9 +100,7 @@ func LoadEmbeddedSystems() (*SystemRegistry, error) {
 
 // All returns all curated system definitions.
 func (r *SystemRegistry) All() []SystemDefinition {
-	out := make([]SystemDefinition, len(r.all))
-	copy(out, r.all)
-	return out
+	return slices.Clone(r.all)
 }
 
 // ResolveSlug resolves an ES-DE slug, alias, Libretro name, or LaunchBox platform to a canonical slug.

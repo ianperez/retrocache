@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +13,18 @@ import (
 	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/upstream"
 )
+
+var hopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
 
 type expectedHostCtxKey struct{}
 
@@ -109,7 +119,7 @@ func newDispatcher(ca *CA, ss *screenscraper.Service, logger *slog.Logger) http.
 		}
 
 		// 2. Validate and normalize HTTP Host against strict allowlist.
-		host, ok := parseNormalizedHost(r.Host)
+		host, _, ok := parseHostPort(r.Host, "", false)
 		if !ok || !ca.IsInterceptedHost(host) {
 			http.Error(rec, "host not allowed for MITM interception", http.StatusForbidden)
 			return
@@ -158,51 +168,20 @@ func newDispatcher(ca *CA, ss *screenscraper.Service, logger *slog.Logger) http.
 	})
 }
 
-func parseNormalizedHost(rawHost string) (string, bool) {
-	s := strings.TrimSpace(rawHost)
-	if s == "" {
-		return "", false
-	}
-	if h, p, err := net.SplitHostPort(s); err == nil {
-		portNum, perr := strconv.Atoi(p)
-		if perr != nil || portNum < 1 || portNum > 65535 {
-			return "", false
-		}
-		s = h
-	} else if strings.Contains(s, ":") {
-		return "", false
-	}
-	norm := normalizeDomain(s)
-	if norm == "" {
-		return "", false
-	}
-	return norm, true
-}
-
 func stripHopByHopHeaders(h http.Header) {
 	if h == nil {
 		return
 	}
 	// Strip any header nominated by RFC 9110 Connection header(s).
 	for _, connVal := range h.Values("Connection") {
-		for _, tok := range strings.Split(connVal, ",") {
+		for tok := range strings.SplitSeq(connVal, ",") {
 			if name := strings.TrimSpace(tok); name != "" {
 				h.Del(name)
 			}
 		}
 	}
 	// Strip standard hop-by-hop headers.
-	for _, k := range []string{
-		"Connection",
-		"Keep-Alive",
-		"Proxy-Authenticate",
-		"Proxy-Authorization",
-		"Proxy-Connection",
-		"Te",
-		"Trailer",
-		"Transfer-Encoding",
-		"Upgrade",
-	} {
+	for _, k := range hopByHopHeaders {
 		h.Del(k)
 	}
 	// Strip any remaining Proxy-* headers.

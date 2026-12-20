@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -155,7 +156,7 @@ func (s *Server) requireAdminAuth(next http.Handler) http.Handler {
 		provided := strings.TrimSpace(r.Header.Get("X-API-Key"))
 		if provided == "" {
 			auth := strings.TrimSpace(r.Header.Get("Authorization"))
-			if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			if len(auth) >= 7 && strings.EqualFold(auth[:7], "bearer ") {
 				provided = strings.TrimSpace(auth[7:])
 			}
 		}
@@ -292,7 +293,7 @@ type apiErrorEnvelope struct {
 
 func writeAPIError(w http.ResponseWriter, status int, code, message string, retryAfterSec int64) {
 	if retryAfterSec > 0 {
-		w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfterSec))
+		w.Header().Set("Retry-After", strconv.FormatInt(retryAfterSec, 10))
 	}
 	writeJSON(w, status, apiErrorEnvelope{
 		Error: APIErrorBody{
@@ -303,15 +304,26 @@ func writeAPIError(w http.ResponseWriter, status int, code, message string, retr
 	})
 }
 
+// writeInternalError logs the full error server-side and returns a safe generic message to clients
+// so internal SQLite/filesystem details are never exposed on public API endpoints.
+func (s *Server) writeInternalError(w http.ResponseWriter, r *http.Request, code, safeMessage string, err error) {
+	s.logger.Error("api internal error", "code", code, "path", r.URL.Path, "error", err)
+	writeAPIError(w, http.StatusInternalServerError, code, safeMessage, 0)
+}
+
+func writeRawJSON(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	b, err := json.Marshal(payload)
 	if err != nil {
 		http.Error(w, "json encode error", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write(b)
+	writeRawJSON(w, status, b)
 }
 
 // writeJSONWithETag computes a strong ETag over the marshaled JSON and honors RFC 9110 If-None-Match
@@ -323,7 +335,7 @@ func writeJSONWithETag(w http.ResponseWriter, r *http.Request, status int, paylo
 		return
 	}
 	sum := sha256.Sum256(b)
-	etag := fmt.Sprintf(`"%s"`, hex.EncodeToString(sum[:16]))
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "public, max-age=60, must-revalidate")
 
@@ -331,9 +343,7 @@ func writeJSONWithETag(w http.ResponseWriter, r *http.Request, status int, paylo
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = w.Write(b)
+	writeRawJSON(w, status, b)
 }
 
 func ifNoneMatchMatches(headerVal, currentETag string) bool {
@@ -345,9 +355,8 @@ func ifNoneMatchMatches(headerVal, currentETag string) bool {
 		return true
 	}
 	cur := strings.TrimPrefix(currentETag, "W/")
-	for _, part := range strings.Split(h, ",") {
-		tag := strings.TrimSpace(part)
-		tag = strings.TrimPrefix(tag, "W/")
+	for part := range strings.SplitSeq(h, ",") {
+		tag := strings.TrimPrefix(strings.TrimSpace(part), "W/")
 		if tag == cur {
 			return true
 		}

@@ -52,7 +52,7 @@ func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 	flusher := storage.NewHitFlusher(store, logger)
 	quota := upstream.NewQuotaGuard(rootCtx, "screenscraper", store, 2, 20, nil, logger)
 	sched := upstream.NewScheduler(rootCtx, 2, 600, quota, logger)
-	ssClient := screenscraper.NewClient(cfg, upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true}), sched, quota, logger)
+	ssClient := screenscraper.NewClient(cfg, upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true}), quota, logger)
 	ssSvc := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, sched, quota, logger)
 	agg := provider.NewAggregator(cfg, store, cas, flusher, systems, ssSvc, nil, nil, nil, logger)
 	defer func() {
@@ -61,8 +61,7 @@ func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 		_ = store.Close()
 	}()
 
-	srv := api.NewServer(cfg, store, cas, flusher, systems, ssSvc, quota, logger)
-	srv.SetAggregator(agg)
+	srv := api.NewServer(cfg, store, cas, flusher, systems, ssSvc, agg, quota, logger)
 	srv.SetVersion("0.2.0-test")
 	h := srv.Handler()
 
@@ -250,7 +249,7 @@ func TestListGamesBrowsePaginationIndexesAndCORSDelete(t *testing.T) {
 	// 8. Verify server.ui_enabled=false returns 404 on / and /assets/app.js.
 	cfgNoUI := *cfg
 	cfgNoUI.Server.UIEnabled = false
-	srvNoUI := api.NewServer(&cfgNoUI, store, cas, flusher, systems, ssSvc, quota, logger)
+	srvNoUI := api.NewServer(&cfgNoUI, store, cas, flusher, systems, ssSvc, agg, quota, logger)
 	for _, p := range []string{"/", "/assets/app.js"} {
 		rec := httptest.NewRecorder()
 		srvNoUI.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
@@ -419,14 +418,15 @@ func TestCatalogTotalDeepOffsetAndLetterJump(t *testing.T) {
 	flusher := storage.NewHitFlusher(store, logger)
 	quota := upstream.NewQuotaGuard(ctx, "screenscraper", store, 2, 20, nil, logger)
 	sched := upstream.NewScheduler(ctx, 2, 600, quota, logger)
-	ssClient := screenscraper.NewClient(cfg, upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true}), sched, quota, logger)
+	ssClient := screenscraper.NewClient(cfg, upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true}), quota, logger)
 	ssSvc := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, sched, quota, logger)
+	agg := provider.NewAggregator(cfg, store, cas, flusher, systems, ssSvc, nil, nil, nil, logger)
 	defer func() {
 		cancelRoot()
 		sched.Wait()
 		_ = store.Close()
 	}()
-	srv := api.NewServer(cfg, store, cas, flusher, systems, ssSvc, quota, logger)
+	srv := api.NewServer(cfg, store, cas, flusher, systems, ssSvc, agg, quota, logger)
 	h := srv.Handler()
 
 	// 1. Empty DB must serialize "total":0 explicitly (never omitted) on browse and punctuation-only search.
@@ -703,7 +703,7 @@ func TestPhase1ESDELookupMatchHeadersIncludeMediaAndSeedConflict(t *testing.T) {
 	quota := upstream.NewQuotaGuard(ctx, "screenscraper", store, 2, 20, nil, logger)
 	quota.UpdateFromUserInfo(ctx, 12, 20000, 2, "1")
 	sched := upstream.NewScheduler(ctx, 2, 600, quota, logger)
-	ssClient := screenscraper.NewClient(cfg, upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true}), sched, quota, logger)
+	ssClient := screenscraper.NewClient(cfg, upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true}), quota, logger)
 	ssSvc := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, sched, quota, logger)
 	agg := provider.NewAggregator(cfg, store, cas, flusher, systems, ssSvc, nil, nil, nil, logger)
 	defer func() {
@@ -711,8 +711,7 @@ func TestPhase1ESDELookupMatchHeadersIncludeMediaAndSeedConflict(t *testing.T) {
 		sched.Wait()
 		_ = store.Close()
 	}()
-	srv := api.NewServer(cfg, store, cas, flusher, systems, ssSvc, quota, logger)
-	srv.SetAggregator(agg)
+	srv := api.NewServer(cfg, store, cas, flusher, systems, ssSvc, agg, quota, logger)
 	h := srv.Handler()
 
 	// Verify satellaview reclaimed screenscraper_id=107 cleanly.

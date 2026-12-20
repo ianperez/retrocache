@@ -97,3 +97,20 @@ func TestSteamGridDBFallbackErrorDoesNotPoisonNegativeCache(t *testing.T) {
 		t.Fatalf("fallback HTTP 500 poisoned negative media cache! gridCalls = %d, want 4", gridCalls.Load())
 	}
 }
+
+func TestSelectBestAssetSinglePassTieBreaking(t *testing.T) {
+	items := []steamgriddb.AssetItem{
+		{ID: 1, Score: 5, Upvotes: 10, Mime: "image/jpeg", URL: "https://cdn2.steamgriddb.com/1.jpg", NSFW: true},
+		{ID: 2, Score: 5, Upvotes: 10, Mime: "image/jpeg", URL: "https://cdn2.steamgriddb.com/2.jpg"},
+		{ID: 3, Score: 5, Upvotes: 10, Mime: "image/png", URL: "https://cdn2.steamgriddb.com/3.png"},
+		{ID: 4, Score: 5, Upvotes: 10, Mime: "image/png", URL: "https://cdn2.steamgriddb.com/4.png"},
+	}
+	best, ok := steamgriddb.SelectBestAsset(items, false, false)
+	if !ok || best == nil {
+		t.Fatalf("expected best asset, got nil")
+	}
+	// Item 3 beats Item 2 on mimeRank (png > jpeg), and beats Item 4 by preserving input order on exact tie!
+	if best.ID != 3 {
+		t.Fatalf("best.ID = %d, want 3", best.ID)
+	}
+}

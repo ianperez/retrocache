@@ -16,7 +16,6 @@ import (
 
 	"github.com/ianperez/retrocache/internal/config"
 	"github.com/ianperez/retrocache/internal/provider"
-	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
 )
@@ -60,7 +59,6 @@ type TrickleManager struct {
 	rootCtx context.Context
 	store   *storage.Store
 	systems *config.SystemRegistry
-	ss      *screenscraper.Service
 	agg     *provider.Aggregator
 	logger  *slog.Logger
 
@@ -76,7 +74,7 @@ func NewTrickleManager(
 	rootCtx context.Context,
 	store *storage.Store,
 	systems *config.SystemRegistry,
-	ss *screenscraper.Service,
+	agg *provider.Aggregator,
 	logger *slog.Logger,
 ) *TrickleManager {
 	if logger == nil {
@@ -86,17 +84,10 @@ func NewTrickleManager(
 		rootCtx: rootCtx,
 		store:   store,
 		systems: systems,
-		ss:      ss,
+		agg:     agg,
 		logger:  logger,
 		status:  TrickleStatus{State: "idle"},
 	}
-}
-
-// SetAggregator attaches a multi-provider Aggregator to enable --provider hasheous|igdb prewarming.
-func (m *TrickleManager) SetAggregator(agg *provider.Aggregator) {
-	m.mu.Lock()
-	m.agg = agg
-	m.mu.Unlock()
 }
 
 func (m *TrickleManager) nextJobID(now time.Time) string {
@@ -201,7 +192,6 @@ func (m *TrickleManager) execute(ctx context.Context, req TrickleRequest) {
 	}
 
 	m.mu.Lock()
-	agg := m.agg
 	m.status.Total = len(queries)
 	m.mu.Unlock()
 
@@ -211,15 +201,7 @@ func (m *TrickleManager) execute(ctx context.Context, req TrickleRequest) {
 			return
 		}
 
-		var (
-			res screenscraper.PrewarmResult
-			err error
-		)
-		if agg != nil {
-			res, err = agg.PrewarmGameLowPriority(ctx, req.Provider, queries[i], req.MediaTypes)
-		} else {
-			res, err = m.ss.PrewarmGameLowPriority(ctx, queries[i], req.MediaTypes)
-		}
+		res, err := m.agg.PrewarmGameLowPriority(ctx, req.Provider, queries[i], req.MediaTypes)
 		if err != nil {
 			if qErr, isQuota := upstream.IsQuotaCircuitOpen(err); isQuota {
 				if !req.Daemon {
@@ -495,17 +477,11 @@ func (m *TrickleManager) validateTrickleRequest(req *TrickleRequest) error {
 	default:
 		return fmt.Errorf("invalid prewarm provider %q (want screenscraper, hasheous, or igdb)", req.Provider)
 	}
-	m.mu.Lock()
-	agg := m.agg
-	m.mu.Unlock()
-	if agg != nil {
-		if err := agg.IsProviderReady(req.Provider); err != nil {
-			return err
-		}
-	} else if req.Provider != "screenscraper" {
-		return fmt.Errorf("provider %q requires multi-provider aggregator", req.Provider)
-	} else if m.ss == nil {
-		return fmt.Errorf("screenscraper service is not configured")
+	if m.agg == nil {
+		return fmt.Errorf("provider aggregator is not configured")
+	}
+	if err := m.agg.IsProviderReady(req.Provider); err != nil {
+		return err
 	}
 	switch req.Mode {
 	case "missing_db":

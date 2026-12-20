@@ -22,6 +22,7 @@ import (
 	"github.com/ianperez/retrocache/internal/api"
 	"github.com/ianperez/retrocache/internal/config"
 	"github.com/ianperez/retrocache/internal/prewarm"
+	"github.com/ianperez/retrocache/internal/provider"
 	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
@@ -253,9 +254,10 @@ func TestESDEAndSkyscraperImportServesSyntheticOffline(t *testing.T) {
 		sched.Wait()
 	}()
 	httpClient := upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true})
-	ssClient := screenscraper.NewClient(cfg, httpClient, sched, quota, nil)
+	ssClient := screenscraper.NewClient(cfg, httpClient, quota, nil)
 	ssService := screenscraper.NewService(cfg, store, cas, flusher, sysReg, ssClient, sched, quota, nil)
-	apiSrv := api.NewServer(cfg, store, cas, flusher, sysReg, ssService, quota, nil)
+	agg := provider.NewAggregator(cfg, store, cas, flusher, sysReg, ssService, nil, nil, nil, nil)
+	apiSrv := api.NewServer(cfg, store, cas, flusher, sysReg, ssService, agg, quota, nil)
 	ts := httptest.NewServer(apiSrv.Handler())
 	defer ts.Close()
 
@@ -706,16 +708,17 @@ func TestTricklePrewarmerPriorityQuotaReserveAndAdminAPI(t *testing.T) {
 	}, nil)
 	sched = upstream.NewScheduler(rootCtx, 2, 6000, quota, nil)
 	httpClient := upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true})
-	ssClient := screenscraper.NewClient(cfg, httpClient, sched, quota, nil)
+	ssClient := screenscraper.NewClient(cfg, httpClient, quota, nil)
 	ssService := screenscraper.NewService(cfg, store, cas, flusher, sysReg, ssClient, sched, quota, nil)
-	trickleMgr := prewarm.NewTrickleManager(rootCtx, store, sysReg, ssService, nil)
+	agg := provider.NewAggregator(cfg, store, cas, flusher, sysReg, ssService, nil, nil, nil, nil)
+	trickleMgr := prewarm.NewTrickleManager(rootCtx, store, sysReg, agg, nil)
 	defer func() {
 		cancelRoot()
 		trickleMgr.Wait()
 		sched.Wait()
 	}()
 
-	apiSrv := api.NewServer(cfg, store, cas, flusher, sysReg, ssService, quota, nil)
+	apiSrv := api.NewServer(cfg, store, cas, flusher, sysReg, ssService, agg, quota, nil)
 	apiSrv.SetTrickleManager(trickleMgr)
 	ts := httptest.NewServer(apiSrv.Handler())
 	defer ts.Close()
@@ -930,9 +933,12 @@ func TestLogiqxXMLDATCloneOfMAMEZipAndCharset(t *testing.T) {
 		sched.Wait()
 	}()
 	httpClient := upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true})
-	ssClient := screenscraper.NewClient(cfg, httpClient, sched, quota, nil)
+	cfg.ScreenScraper.DevID = "testdev"
+	cfg.ScreenScraper.DevPassword = "testpass"
+	ssClient := screenscraper.NewClient(cfg, httpClient, quota, nil)
 	ssService := screenscraper.NewService(cfg, store, cas, flusher, sysReg, ssClient, sched, quota, nil)
-	mgr := prewarm.NewTrickleManager(rootCtx, store, sysReg, ssService, nil)
+	agg := provider.NewAggregator(cfg, store, cas, flusher, sysReg, ssService, nil, nil, nil, nil)
+	mgr := prewarm.NewTrickleManager(rootCtx, store, sysReg, agg, nil)
 
 	// Mark Lumines as already SS-enriched so trickle finishes offline with Total=1, Hits=1!
 	_, _ = store.WriteDB().ExecContext(ctx, `UPDATE games SET provider_fetched_at = '{"screenscraper":1700000000}' WHERE id = ?`, lumines.ID)

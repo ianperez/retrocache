@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"slices"
 	"sync"
 )
 
@@ -102,13 +103,6 @@ func (s *PrioritySemaphore) SetLimit(newLimit int) {
 	s.mu.Unlock()
 }
 
-// Stats returns current (inFlight, limit).
-func (s *PrioritySemaphore) Stats() (int, int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.inFlight, s.limit
-}
-
 func (s *PrioritySemaphore) wakeLocked() {
 	for s.inFlight < s.limit {
 		w := s.popWaiterLocked()
@@ -128,12 +122,18 @@ func (s *PrioritySemaphore) popWaiterLocked() *waiter {
 		w := s.highWaiters[0]
 		s.highWaiters[0] = nil
 		s.highWaiters = s.highWaiters[1:]
+		if len(s.highWaiters) == 0 {
+			s.highWaiters = nil
+		}
 		return w
 	}
 	if len(s.lowWaiters) > 0 {
 		w := s.lowWaiters[0]
 		s.lowWaiters[0] = nil
 		s.lowWaiters = s.lowWaiters[1:]
+		if len(s.lowWaiters) == 0 {
+			s.lowWaiters = nil
+		}
 		return w
 	}
 	return nil
@@ -144,13 +144,10 @@ func (s *PrioritySemaphore) removeWaiterLocked(prio Priority, target *waiter) {
 	if prio == PriorityLow {
 		queue = &s.lowWaiters
 	}
-	q := *queue
-	for i, w := range q {
-		if w == target {
-			copy(q[i:], q[i+1:])
-			q[len(q)-1] = nil
-			*queue = q[:len(q)-1]
-			return
+	if idx := slices.Index(*queue, target); idx >= 0 {
+		*queue = slices.Delete(*queue, idx, idx+1)
+		if len(*queue) == 0 {
+			*queue = nil
 		}
 	}
 }

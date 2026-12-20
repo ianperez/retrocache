@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -27,9 +28,9 @@ var (
 	authQueryKeys = []string{"devid", "devpassword", "devdebugpassword", "ssid", "sspassword"}
 )
 
-// ScrubCredentials removes devid/devpassword/ssid/sspassword from all ScreenScraper URLs
-// inside a JSON or XML response body (handling PHP \/ escaping and XML &amp; entities).
-func ScrubCredentials(body []byte, format string) []byte {
+// rewriteSSURLs matches ScreenScraper URLs in body, transparently unescaping JSON \/ and XML &amp;,
+// invokes transform on each parsed *url.URL, and re-applies any original escaping when transform returns changed=true.
+func rewriteSSURLs(body []byte, format string, transform func(u *url.URL) (string, bool)) []byte {
 	isJSON := strings.EqualFold(format, "json")
 	isXML := strings.EqualFold(format, "xml")
 
@@ -50,13 +51,12 @@ func ScrubCredentials(body []byte, format string) []byte {
 		if err != nil {
 			return match
 		}
-		q := u.Query()
-		for _, k := range authQueryKeys {
-			q.Del(k)
-		}
-		u.RawQuery = q.Encode()
 
-		rebuilt := u.String()
+		rebuilt, changed := transform(u)
+		if !changed {
+			return match
+		}
+
 		if hadEscapedSlashes {
 			rebuilt = strings.ReplaceAll(rebuilt, `/`, `\/`)
 		}
@@ -64,6 +64,19 @@ func ScrubCredentials(body []byte, format string) []byte {
 			rebuilt = strings.ReplaceAll(rebuilt, `&`, `&amp;`)
 		}
 		return []byte(rebuilt)
+	})
+}
+
+// ScrubCredentials removes devid/devpassword/ssid/sspassword from all ScreenScraper URLs
+// inside a JSON or XML response body (handling PHP \/ escaping and XML &amp; entities).
+func ScrubCredentials(body []byte, format string) []byte {
+	return rewriteSSURLs(body, format, func(u *url.URL) (string, bool) {
+		q := u.Query()
+		for _, k := range authQueryKeys {
+			q.Del(k)
+		}
+		u.RawQuery = q.Encode()
+		return u.String(), true
 	})
 }
 
@@ -96,9 +109,6 @@ func RewriteMediaURLs(body []byte, format, publicBaseURL string, mitmMode bool) 
 // (swapping scheme+host to publicBaseURL) or MITM mode (upgrading http:// -> https://, stripping :80,
 // preserving percent-encoding, and redirecting any non-intercepted subdomain to mitmHost/interceptDomains[0]).
 func RewriteMediaURLsForRequest(body []byte, format, publicBaseURL string, mitmMode bool, mitmHost string, interceptDomains []string) []byte {
-	isJSON := strings.EqualFold(format, "json")
-	isXML := strings.EqualFold(format, "xml")
-
 	if mitmMode {
 		interceptSet := make(map[string]struct{}, len(interceptDomains))
 		for _, d := range interceptDomains {
@@ -111,33 +121,14 @@ func RewriteMediaURLsForRequest(body []byte, format, publicBaseURL string, mitmM
 			fallbackHost = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(interceptDomains[0])), ".")
 		}
 
-		return ssURLRe.ReplaceAllFunc(body, func(match []byte) []byte {
-			raw := string(match)
-			hadEscapedSlashes := isJSON && strings.Contains(raw, `\/`)
-			hadXMLEntities := isXML && strings.Contains(raw, `&amp;`)
-
-			unescaped := raw
-			if hadEscapedSlashes {
-				unescaped = strings.ReplaceAll(unescaped, `\/`, `/`)
-			}
-			if hadXMLEntities {
-				unescaped = strings.ReplaceAll(unescaped, `&amp;`, `&`)
-			}
-
-			u, err := url.Parse(unescaped)
-			if err != nil {
-				return match
-			}
-
+		return rewriteSSURLs(body, format, func(u *url.URL) (string, bool) {
 			changed := false
 			hostOnly := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-			port := u.Port()
 
 			if strings.EqualFold(u.Scheme, "http") {
 				u.Scheme = "https"
-				if port == "80" {
+				if u.Port() == "80" {
 					u.Host = hostOnly
-					port = ""
 				}
 				changed = true
 			}
@@ -148,55 +139,23 @@ func RewriteMediaURLsForRequest(body []byte, format, publicBaseURL string, mitmM
 				}
 			}
 			if !changed {
-				return match
+				return "", false
 			}
-
-			rebuilt := u.String()
-			if hadEscapedSlashes {
-				rebuilt = strings.ReplaceAll(rebuilt, `/`, `\/`)
-			}
-			if hadXMLEntities {
-				rebuilt = strings.ReplaceAll(rebuilt, `&`, `&amp;`)
-			}
-			return []byte(rebuilt)
+			return u.String(), true
 		})
 	}
 
-	if strings.TrimSpace(publicBaseURL) == "" {
+	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
+	if base == "" {
 		return body
 	}
-	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
 
-	return ssURLRe.ReplaceAllFunc(body, func(match []byte) []byte {
-		raw := string(match)
-		hadEscapedSlashes := isJSON && strings.Contains(raw, `\/`)
-		hadXMLEntities := isXML && strings.Contains(raw, `&amp;`)
-
-		unescaped := raw
-		if hadEscapedSlashes {
-			unescaped = strings.ReplaceAll(unescaped, `\/`, `/`)
-		}
-		if hadXMLEntities {
-			unescaped = strings.ReplaceAll(unescaped, `&amp;`, `&`)
-		}
-
-		u, err := url.Parse(unescaped)
-		if err != nil {
-			return match
-		}
-		// Keep escaped path (/api2/... or /medias/...) and scrubbed query string, swap scheme+host to publicBaseURL.
+	return rewriteSSURLs(body, format, func(u *url.URL) (string, bool) {
 		target := base + u.EscapedPath()
 		if u.RawQuery != "" {
 			target += "?" + u.RawQuery
 		}
-
-		if hadEscapedSlashes {
-			target = strings.ReplaceAll(target, `/`, `\/`)
-		}
-		if hadXMLEntities {
-			target = strings.ReplaceAll(target, `&`, `&amp;`)
-		}
-		return []byte(target)
+		return target, true
 	})
 }
 
@@ -226,10 +185,41 @@ func RewriteMaxThreads(body []byte, format string, advertiseThreads int) []byte 
 	return body
 }
 
+// ParseTrustedProxies parses IP literals and CIDR strings into netip.Prefix slices for O(1) per-request checks.
+func ParseTrustedProxies(trusted []string) []netip.Prefix {
+	if len(trusted) == 0 {
+		return nil
+	}
+	out := make([]netip.Prefix, 0, len(trusted))
+	for _, entry := range trusted {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if p, err := netip.ParsePrefix(entry); err == nil {
+				out = append(out, p)
+			}
+		} else if addr, err := netip.ParseAddr(entry); err == nil {
+			addr = addr.Unmap()
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return out
+}
+
 // DerivePublicBaseURL resolves the public URL for rewritten media links:
 // uses server.public_base_url if set, otherwise safely derives scheme + host from the request
 // (honoring X-Forwarded-* only when the remote peer is in server.trusted_proxies).
 func DerivePublicBaseURL(r *http.Request, cfg *config.Config) string {
+	var prefixes []netip.Prefix
+	if cfg != nil {
+		prefixes = ParseTrustedProxies(cfg.Server.TrustedProxies)
+	}
+	return derivePublicBaseURLWithPrefixes(r, cfg, prefixes)
+}
+
+func derivePublicBaseURLWithPrefixes(r *http.Request, cfg *config.Config, trusted []netip.Prefix) string {
 	if cfg != nil && cfg.Server.PublicBaseURL != "" {
 		return strings.TrimRight(cfg.Server.PublicBaseURL, "/")
 	}
@@ -243,7 +233,7 @@ func DerivePublicBaseURL(r *http.Request, cfg *config.Config) string {
 	}
 	host := strings.TrimSpace(r.Host)
 
-	if cfg != nil && isTrustedProxy(r.RemoteAddr, cfg.Server.TrustedProxies) {
+	if isTrustedProxyPrefix(r.RemoteAddr, trusted) {
 		if proto := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); proto == "http" || proto == "https" {
 			scheme = proto
 		}
@@ -265,7 +255,7 @@ func isValidHost(host string) bool {
 	return validHostRe.MatchString(host)
 }
 
-func isTrustedProxy(remoteAddr string, trusted []string) bool {
+func isTrustedProxyPrefix(remoteAddr string, trusted []netip.Prefix) bool {
 	if len(trusted) == 0 {
 		return false
 	}
@@ -273,20 +263,13 @@ func isTrustedProxy(remoteAddr string, trusted []string) bool {
 	if err != nil {
 		ipStr = remoteAddr
 	}
-	ip := net.ParseIP(strings.TrimSpace(ipStr))
-	if ip == nil {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+	if err != nil {
 		return false
 	}
-	for _, entry := range trusted {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		if strings.Contains(entry, "/") {
-			if _, cidr, err := net.ParseCIDR(entry); err == nil && cidr.Contains(ip) {
-				return true
-			}
-		} else if tIP := net.ParseIP(entry); tIP != nil && tIP.Equal(ip) {
+	addr = addr.Unmap()
+	for _, p := range trusted {
+		if p.Contains(addr) {
 			return true
 		}
 	}

@@ -1,17 +1,10 @@
 package steamgriddb
 
 import (
-	"path/filepath"
-	"regexp"
-	"sort"
 	"strings"
 
+	"github.com/ianperez/retrocache/internal/provider/internal/provutil"
 	"github.com/ianperez/retrocache/internal/storage"
-)
-
-var (
-	parenTagsRe   = regexp.MustCompile(`\s*[\(\[][^\)\]]*[\)\]]`)
-	trailingArtRe = regexp.MustCompile(`(?i)^(.+?),\s*(the|a|an)(?:\s*$|(\s+-\s+|\s*:\s*)(.*))$`)
 )
 
 // AutocompleteResponse models GET /search/autocomplete/{term}.
@@ -51,31 +44,7 @@ type AssetItem struct {
 
 // CleanSearchTitle strips ROM extensions, No-Intro tags, and reorders trailing articles.
 func CleanSearchTitle(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	ext := strings.ToLower(filepath.Ext(s))
-	switch ext {
-	case ".zip", ".7z", ".sfc", ".smc", ".nes", ".gb", ".gbc", ".gba", ".nds", ".3ds",
-		".n64", ".z64", ".v64", ".iso", ".cue", ".bin", ".chd", ".rvz", ".cso", ".pbp",
-		".md", ".gen", ".sms", ".gg", ".pce", ".ngp", ".ws", ".wsc", ".rom":
-		s = strings.TrimSuffix(s, filepath.Ext(s))
-	}
-	s = strings.TrimSpace(parenTagsRe.ReplaceAllString(s, ""))
-	if m := trailingArtRe.FindStringSubmatch(s); len(m) == 5 {
-		mainPart := strings.TrimSpace(m[1])
-		art := strings.TrimSpace(m[2])
-		sep := m[3]
-		rest := strings.TrimSpace(m[4])
-		if mainPart != "" && !strings.HasPrefix(strings.ToLower(mainPart), strings.ToLower(art)+" ") {
-			s = art + " " + mainPart
-			if sep != "" && rest != "" {
-				s += sep + rest
-			}
-		}
-	}
-	return strings.TrimSpace(s)
+	return provutil.CleanSearchTitle(raw)
 }
 
 // SelectAutocompleteMatch picks an exact NormalizeTitle match from SteamGridDB autocomplete results,
@@ -106,38 +75,36 @@ func SelectAutocompleteMatch(items []AutocompleteGame, queryTitle string) (int64
 	return 0, false
 }
 
-// SelectBestAsset chooses the highest-scored safe artwork candidate matching NSFW/humor/epilepsy policy.
+// SelectBestAsset chooses the highest-scored safe artwork candidate matching NSFW/humor/epilepsy policy
+// in a single O(n) pass, breaking ties by preserving input order.
 func SelectBestAsset(items []AssetItem, allowNSFW, allowHumor bool) (*AssetItem, bool) {
-	var valid []AssetItem
+	var (
+		best    AssetItem
+		hasBest bool
+	)
 	for _, it := range items {
-		if strings.TrimSpace(it.URL) == "" {
+		if strings.TrimSpace(it.URL) == "" || it.Epilepsy || (!allowNSFW && it.NSFW) || (!allowHumor && it.Humor) {
 			continue
 		}
-		if it.Epilepsy {
-			continue
+		if !hasBest || isBetterAsset(it, best) {
+			best = it
+			hasBest = true
 		}
-		if !allowNSFW && it.NSFW {
-			continue
-		}
-		if !allowHumor && it.Humor {
-			continue
-		}
-		valid = append(valid, it)
 	}
-	if len(valid) == 0 {
+	if !hasBest {
 		return nil, false
 	}
-	sort.SliceStable(valid, func(i, j int) bool {
-		if valid[i].Score != valid[j].Score {
-			return valid[i].Score > valid[j].Score
-		}
-		if valid[i].Upvotes != valid[j].Upvotes {
-			return valid[i].Upvotes > valid[j].Upvotes
-		}
-		return mimeRank(valid[i].Mime) > mimeRank(valid[j].Mime)
-	})
-	best := valid[0]
 	return &best, true
+}
+
+func isBetterAsset(a, b AssetItem) bool {
+	if a.Score != b.Score {
+		return a.Score > b.Score
+	}
+	if a.Upvotes != b.Upvotes {
+		return a.Upvotes > b.Upvotes
+	}
+	return mimeRank(a.Mime) > mimeRank(b.Mime)
 }
 
 func mimeRank(m string) int {

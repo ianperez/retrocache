@@ -170,7 +170,7 @@ func TestClientRedactsSecretsOnUpstreamError(t *testing.T) {
 	cfg.ScreenScraper.SSID = "myuser"
 	cfg.ScreenScraper.SSPassword = "UserSecretValue456"
 
-	client := screenscraper.NewClient(cfg, slowUpstream.Client(), nil, nil, nil)
+	client := screenscraper.NewClient(cfg, slowUpstream.Client(), nil, nil)
 
 	params, _ := client.BuildAuthParams(url.Values{
 		"systemeid":        {"4"},

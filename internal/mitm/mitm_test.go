@@ -320,7 +320,7 @@ func newMITMTestHarness(t *testing.T, allowPassthrough bool) *mitmTestHarness {
 		AllowLoopback: true,
 		AddHopHeader:  true,
 	})
-	ssClient := screenscraper.NewClient(cfg, ssHTTP, sched, quota, testLogger())
+	ssClient := screenscraper.NewClient(cfg, ssHTTP, quota, testLogger())
 	ssService := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, sched, quota, testLogger())
 
 	mgr, err := NewManager(cfg, ssService, testLogger())

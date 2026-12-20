@@ -15,6 +15,7 @@ import (
 
 	"github.com/ianperez/retrocache/internal/api"
 	"github.com/ianperez/retrocache/internal/config"
+	"github.com/ianperez/retrocache/internal/provider"
 	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
@@ -178,9 +179,10 @@ func newTestStack(t *testing.T, mock *mockScreenScraper) (*httptest.Server, *sto
 	}, nil)
 	sched = upstream.NewScheduler(rootCtx, cfg.ScreenScraper.MaxThreads, cfg.ScreenScraper.MaxRPM, quota, nil)
 	httpClient := upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true})
-	ssClient := screenscraper.NewClient(cfg, httpClient, sched, quota, nil)
+	ssClient := screenscraper.NewClient(cfg, httpClient, quota, nil)
 	ssService := screenscraper.NewService(cfg, store, cas, flusher, sysReg, ssClient, sched, quota, nil)
-	apiSrv := api.NewServer(cfg, store, cas, flusher, sysReg, ssService, quota, nil)
+	agg := provider.NewAggregator(cfg, store, cas, flusher, sysReg, ssService, nil, nil, nil, nil)
+	apiSrv := api.NewServer(cfg, store, cas, flusher, sysReg, ssService, agg, quota, nil)
 	ts := httptest.NewServer(apiSrv.Handler())
 
 	t.Cleanup(func() {

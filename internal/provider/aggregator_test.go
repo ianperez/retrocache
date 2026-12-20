@@ -167,7 +167,7 @@ func TestAggregatorSequentialProvidersAndQuotaFallback(t *testing.T) {
 	hc := upstream.NewHTTPClient(upstream.TransportOptions{AllowedDomains: allowed, AllowLoopback: true})
 	authHC := upstream.NewHTTPClient(upstream.TransportOptions{AllowedDomains: allowed, AllowLoopback: true, DisableRedirects: true})
 
-	ssSvc := screenscraper.NewService(cfg, store, cas, flusher, systems, screenscraper.NewClient(cfg, hc, ssSched, quota, nil), ssSched, quota, nil)
+	ssSvc := screenscraper.NewService(cfg, store, cas, flusher, systems, screenscraper.NewClient(cfg, hc, quota, nil), ssSched, quota, nil)
 	hashSvc := hasheous.NewService(cfg, store, systems, hc, hashSched, nil)
 	igdbSvc := igdb.NewService(cfg, store, cas, systems, igdb.NewTokenManager(cfg.IGDB.AuthURL, cfg.IGDB.ClientID, cfg.IGDB.ClientSecret, authHC), hc, hc, allowed, true, igdbSched, nil)
 	sgdbSvc := steamgriddb.NewService(cfg, store, cas, hc, hc, allowed, true, sgdbSched, nil)

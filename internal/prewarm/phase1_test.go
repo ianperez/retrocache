@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/ianperez/retrocache/internal/config"
-	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
 )
 
@@ -136,7 +135,7 @@ func TestTrickleRomsDirResolvesSystemAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tm := NewTrickleManager(ctx, store, sysReg, &screenscraper.Service{}, nil)
+	tm := NewTrickleManager(ctx, store, sysReg, nil, nil)
 	// Filter by display name alias "Super Nintendo Entertainment System" -> should resolve to "snes"
 	// and match ONLY the snes ROM.
 	targets, err := tm.collectTargets(ctx, TrickleRequest{

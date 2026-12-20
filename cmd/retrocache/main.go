@@ -357,7 +357,7 @@ func buildProviders(
 		AllowedDomains: upstream.AppendURLHost([]string{"screenscraper.fr"}, cfg.ScreenScraper.BaseURL),
 		AddHopHeader:   cfg.MITM.Enabled,
 	})
-	ssClient := screenscraper.NewClient(cfg, ssHTTP, ssScheduler, quota, logger)
+	ssClient := screenscraper.NewClient(cfg, ssHTTP, quota, logger)
 	ssService := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, ssScheduler, quota, logger)
 
 	// 2. Hasheous (keyless)
@@ -460,12 +460,10 @@ func runServe(configPath string) error {
 	flusher := storage.NewHitFlusher(store, logger)
 
 	ssService, agg, quota, waitProviders := buildProviders(rootCtx, cfg, store, cas, flusher, systems, logger)
-	trickleMgr := prewarm.NewTrickleManager(rootCtx, store, systems, ssService, logger)
-	trickleMgr.SetAggregator(agg)
+	trickleMgr := prewarm.NewTrickleManager(rootCtx, store, systems, agg, logger)
 
-	apiServer := api.NewServer(cfg, store, cas, flusher, systems, ssService, quota, logger)
+	apiServer := api.NewServer(cfg, store, cas, flusher, systems, ssService, agg, quota, logger)
 	apiServer.SetVersion(version)
-	apiServer.SetAggregator(agg)
 	apiServer.SetTrickleManager(trickleMgr)
 
 	// Start optional MITM listeners synchronously before spawning background goroutines and main HTTP server.
@@ -799,14 +797,13 @@ func runPrewarm(ctx context.Context, configPath string, req prewarm.TrickleReque
 	runCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 
 	flusher := storage.NewHitFlusher(store, logger)
-	ssService, agg, _, waitProviders := buildProviders(runCtx, cfg, store, cas, flusher, systems, logger)
+	_, agg, _, waitProviders := buildProviders(runCtx, cfg, store, cas, flusher, systems, logger)
 	defer func() {
 		stop()
 		waitProviders()
 	}()
 
-	mgr := prewarm.NewTrickleManager(runCtx, store, systems, ssService, logger)
-	mgr.SetAggregator(agg)
+	mgr := prewarm.NewTrickleManager(runCtx, store, systems, agg, logger)
 	status, err := mgr.RunSync(runCtx, req)
 	if err != nil {
 		return err

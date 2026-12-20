@@ -2,22 +2,17 @@ package provider
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"sort"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ianperez/retrocache/internal/config"
 	"github.com/ianperez/retrocache/internal/logging"
 	"github.com/ianperez/retrocache/internal/provider/hasheous"
 	"github.com/ianperez/retrocache/internal/provider/igdb"
+	"github.com/ianperez/retrocache/internal/provider/internal/provutil"
 	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/provider/steamgriddb"
 	"github.com/ianperez/retrocache/internal/storage"
@@ -43,11 +38,9 @@ type Aggregator struct {
 	hash    *hasheous.Service
 	igdb    *igdb.Service
 	sgdb    *steamgriddb.Service
-	logger  *slog.Logger
-	nowFunc func() time.Time
-
-	refreshMu   sync.Mutex
-	refreshLast map[string]time.Time
+	logger   *slog.Logger
+	nowFunc  func() time.Time
+	cooldown *provutil.RefreshCooldown
 }
 
 // NewAggregator constructs a multi-provider Aggregator. Any optional provider service may be nil.
@@ -67,18 +60,18 @@ func NewAggregator(
 		logger = slog.Default()
 	}
 	return &Aggregator{
-		cfg:         cfg,
-		store:       store,
-		cas:         cas,
-		flusher:     flusher,
-		systems:     systems,
-		ss:          ss,
-		hash:        hash,
-		igdb:        igdbSvc,
-		sgdb:        sgdbSvc,
-		logger:      logger,
-		nowFunc:     func() time.Time { return time.Now().UTC() },
-		refreshLast: make(map[string]time.Time),
+		cfg:      cfg,
+		store:    store,
+		cas:      cas,
+		flusher:  flusher,
+		systems:  systems,
+		ss:       ss,
+		hash:     hash,
+		igdb:     igdbSvc,
+		sgdb:     sgdbSvc,
+		logger:   logger,
+		nowFunc:  func() time.Time { return time.Now().UTC() },
+		cooldown: provutil.NewRefreshCooldown(),
 	}
 }
 
@@ -283,8 +276,8 @@ func (a *Aggregator) LookupGameV1WithMatch(
 	hasExplicitOverride := len(providerOverride) > 0
 
 	if forceRefresh {
-		ck := a.buildCooldownKey(q, providers)
-		if !a.allowRefresh(ck, now) {
+		ck := provutil.BuildQueryCooldownKey(q, providers)
+		if !a.cooldown.Allow(ck, now, a.cfg.Server.RefreshCooldown.Duration) {
 			forceRefresh = false
 		}
 	}
@@ -470,11 +463,11 @@ func (a *Aggregator) ServeGameMediaV1(
 		prefs = append([]string{strings.ToLower(strings.TrimSpace(regionParam))}, prefs...)
 	}
 
-	forceBypass := isRefreshRequested(r)
+	forceBypass := provutil.IsRefreshRequested(r)
 	if !forceBypass {
 		asset, err := a.cas.FindGameMediaByType(r.Context(), game.ID, normType, prefs)
 		if err == nil && asset != nil && asset.Blob != nil {
-			if a.serveBlobResponse(w, r, asset, "HIT") {
+			if provutil.ServeBlobResponse(w, r, a.cas, a.flusher, a.nowFunc(), asset, "HIT") {
 				return
 			}
 			// Blob file was missing on disk and self-healed by OpenBlob -> fall through to upstream fetch.
@@ -507,7 +500,7 @@ func (a *Aggregator) ServeGameMediaV1(
 				continue
 			}
 			if asset != nil && asset.Blob != nil {
-				if a.serveBlobResponse(w, r, asset, "MISS") {
+				if provutil.ServeBlobResponse(w, r, a.cas, a.flusher, a.nowFunc(), asset, "MISS") {
 					return
 				}
 			}
@@ -523,7 +516,7 @@ func (a *Aggregator) ServeGameMediaV1(
 				continue
 			}
 			if asset != nil && asset.Blob != nil {
-				if a.serveBlobResponse(w, r, asset, "MISS") {
+				if provutil.ServeBlobResponse(w, r, a.cas, a.flusher, a.nowFunc(), asset, "MISS") {
 					return
 				}
 			}
@@ -539,7 +532,7 @@ func (a *Aggregator) ServeGameMediaV1(
 				continue
 			}
 			if asset != nil && asset.Blob != nil {
-				if a.serveBlobResponse(w, r, asset, "MISS") {
+				if provutil.ServeBlobResponse(w, r, a.cas, a.flusher, a.nowFunc(), asset, "MISS") {
 					return
 				}
 			}
@@ -547,47 +540,14 @@ func (a *Aggregator) ServeGameMediaV1(
 	}
 
 	if quotaErr != nil {
-		w.Header().Set("X-RetroCache-Error", "quota_exceeded")
-		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(quotaErr.RetryAfter.Seconds()))))
-		http.Error(w, quotaErr.Error(), http.StatusServiceUnavailable)
+		provutil.WriteQuotaExceeded(w, quotaErr)
 		return
 	}
 	if lastErr != nil {
-		http.Error(w, fmt.Sprintf("upstream media error: %s", logging.RedactString(lastErr.Error())), http.StatusBadGateway)
+		provutil.WriteUpstreamError(w, "upstream media error", lastErr)
 		return
 	}
 	http.NotFound(w, r)
-}
-
-func (a *Aggregator) serveBlobResponse(w http.ResponseWriter, r *http.Request, asset *storage.MediaAsset, cacheStatus string) bool {
-	blob := asset.Blob
-	if blob == nil {
-		return false
-	}
-	f, err := a.cas.OpenBlob(r.Context(), blob.SHA256)
-	if err != nil {
-		if errors.Is(err, storage.ErrBlobMissing) {
-			return false
-		}
-		http.Error(w, "failed to read cached media", http.StatusInternalServerError)
-		return true
-	}
-	defer f.Close()
-
-	if a.flusher != nil {
-		a.flusher.TouchBlob(blob.SHA256, a.nowFunc())
-	}
-	w.Header().Set("X-RetroCache", cacheStatus)
-	w.Header().Set("Content-Type", blob.ContentType)
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'none'; object-src 'none'; style-src 'unsafe-inline'")
-	if strings.Contains(strings.ToLower(blob.ContentType), "svg") {
-		w.Header().Set("Content-Disposition", "attachment")
-	}
-	w.Header().Set("ETag", fmt.Sprintf(`"%s"`, blob.SHA256))
-	w.Header().Set("Cache-Control", "public, max-age=3600, must-revalidate")
-	http.ServeContent(w, r, blob.SHA256, time.Unix(blob.CreatedAt, 0).UTC(), f)
-	return true
 }
 
 func (a *Aggregator) resolveProviderList(override []string) []string {
@@ -624,55 +584,4 @@ func (a *Aggregator) isProviderActive(name string) bool {
 	default:
 		return false
 	}
-}
-
-func (a *Aggregator) buildCooldownKey(q storage.LookupQuery, providers []string) string {
-	sortedProvs := make([]string, len(providers))
-	copy(sortedProvs, providers)
-	sort.Strings(sortedProvs)
-	raw := fmt.Sprintf("v1|%s|%s|%s|%s|%s|%d|%d|%d|%s",
-		strings.ToLower(strings.TrimSpace(q.SystemSlug)),
-		storage.NormalizeHexLower(q.SHA1),
-		storage.NormalizeHexLower(q.MD5),
-		storage.NormalizeCRC32(q.CRC32),
-		storage.NormalizeFilename(q.RomFilename),
-		q.ScreenScraperID, q.IGDBID, q.SteamGridDBID,
-		strings.Join(sortedProvs, ","),
-	)
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:])
-}
-
-func (a *Aggregator) allowRefresh(key string, now time.Time) bool {
-	cooldown := a.cfg.Server.RefreshCooldown.Duration
-	if cooldown <= 0 {
-		return true
-	}
-	a.refreshMu.Lock()
-	defer a.refreshMu.Unlock()
-	if last, ok := a.refreshLast[key]; ok && now.Sub(last) < cooldown {
-		return false
-	}
-	a.refreshLast[key] = now
-	if len(a.refreshLast) > 4096 {
-		cutoff := now.Add(-cooldown)
-		for k, ts := range a.refreshLast {
-			if ts.Before(cutoff) {
-				delete(a.refreshLast, k)
-			}
-		}
-	}
-	return true
-}
-
-func isRefreshRequested(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh")))
-	if q == "1" || q == "true" {
-		return true
-	}
-	cc := strings.ToLower(r.Header.Get("Cache-Control"))
-	return strings.Contains(cc, "no-cache")
 }

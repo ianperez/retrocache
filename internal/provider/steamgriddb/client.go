@@ -2,13 +2,9 @@ package steamgriddb
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
-	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -16,7 +12,7 @@ import (
 	"time"
 
 	"github.com/ianperez/retrocache/internal/config"
-	"github.com/ianperez/retrocache/internal/logging"
+	"github.com/ianperez/retrocache/internal/provider/internal/provutil"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
 )
@@ -100,7 +96,7 @@ func (s *Service) ResolveGameID(ctx context.Context, game *storage.Game, prio up
 	}
 
 	norm := storage.NormalizeTitle(cleaned)
-	cacheKey := sha256Hex("steamgriddb|autocomplete|" + norm)
+	cacheKey := provutil.SHA256Hex("steamgriddb|autocomplete|" + norm)
 	now := s.nowFunc()
 
 	// Check cached autocomplete response (including negative 404 cache).
@@ -121,10 +117,10 @@ func (s *Service) ResolveGameID(ctx context.Context, game *storage.Game, prio up
 	}
 
 	targetURL := strings.TrimRight(s.cfg.SteamGridDB.BaseURL, "/") + "/search/autocomplete/" + url.PathEscape(cleaned)
-	val, err := s.scheduler.Do(ctx, "sgdb-ac:"+cacheKey, prio, 25*time.Second, func(workCtx context.Context) (any, error) {
+	return upstream.DoTyped(ctx, s.scheduler, "sgdb-ac:"+cacheKey, prio, 25*time.Second, func(workCtx context.Context) (int64, error) {
 		statusCode, body, callErr := s.getJSONWithRetry(workCtx, targetURL)
 		if callErr != nil {
-			return int64(0), callErr
+			return 0, callErr
 		}
 		fetchNow := s.nowFunc()
 		negTTL := s.cfg.SteamGridDB.NegativeCacheTTL.Duration
@@ -134,21 +130,21 @@ func (s *Service) ResolveGameID(ctx context.Context, game *storage.Game, prio up
 
 		if statusCode == http.StatusNotFound {
 			s.putNegativeRaw(workCtx, cacheKey, "autocomplete", fetchNow, negTTL)
-			return int64(0), nil
+			return 0, nil
 		}
 		if statusCode != http.StatusOK {
-			return int64(0), fmt.Errorf("steamgriddb autocomplete returned HTTP %d", statusCode)
+			return 0, fmt.Errorf("steamgriddb autocomplete returned HTTP %d", statusCode)
 		}
 
 		var parsed AutocompleteResponse
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			return int64(0), fmt.Errorf("decode steamgriddb autocomplete: %w", err)
+			return 0, fmt.Errorf("decode steamgriddb autocomplete: %w", err)
 		}
 
 		id, ok := SelectAutocompleteMatch(parsed.Data, cleaned)
 		if !ok {
 			s.putNegativeRaw(workCtx, cacheKey, "autocomplete", fetchNow, negTTL)
-			return int64(0), nil
+			return 0, nil
 		}
 
 		s.persistSteamGridDBID(workCtx, game, id, fetchNow.Unix())
@@ -168,10 +164,6 @@ func (s *Service) ResolveGameID(ctx context.Context, game *storage.Game, prio up
 		})
 		return id, nil
 	})
-	if err != nil {
-		return 0, err
-	}
-	return val.(int64), nil
 }
 
 // FetchMedia retrieves artwork from SteamGridDB v2 (grids -> box-2D, heroes -> fanart,
@@ -202,17 +194,10 @@ func (s *Service) FetchMedia(
 	}
 
 	sgdbIDStr := strconv.FormatInt(sgdbID, 10)
-	cacheKey := sha256Hex(fmt.Sprintf("steamgriddb|media|%s|%s", sgdbIDStr, strings.ToLower(normType)))
-	now := s.nowFunc()
+	cacheKey := provutil.SHA256Hex(fmt.Sprintf("steamgriddb|media|%s|%s", sgdbIDStr, strings.ToLower(normType)))
 
-	// Check existing cached or negative-cached asset.
-	if existingAsset, err := s.cas.LookupMediaAsset(ctx, cacheKey); err == nil && existingAsset != nil {
-		if existingAsset.StatusCode == http.StatusOK && existingAsset.Blob != nil {
-			return existingAsset, nil
-		}
-		if existingAsset.StatusCode == http.StatusNotFound && !existingAsset.IsExpired(now) {
-			return nil, nil
-		}
+	if asset, hit := provutil.LookupCachedMedia(ctx, s.cas, cacheKey, s.nowFunc()); hit {
+		return asset, nil
 	}
 
 	endpoint, withDims := endpointForMediaType(normType)
@@ -220,11 +205,11 @@ func (s *Service) FetchMedia(
 		return nil, nil
 	}
 
-	baseQuery := s.buildFilterQuery(withDims)
-	primaryURL := fmt.Sprintf("%s/%s/game/%d?%s", strings.TrimRight(s.cfg.SteamGridDB.BaseURL, "/"), endpoint, sgdbID, baseQuery)
+	baseURL := strings.TrimRight(s.cfg.SteamGridDB.BaseURL, "/")
+	primaryURL := fmt.Sprintf("%s/%s/game/%d?%s", baseURL, endpoint, sgdbID, s.buildFilterQuery(withDims))
 	var fallbackURL string
 	if withDims != "" {
-		fallbackURL = fmt.Sprintf("%s/%s/game/%d?%s", strings.TrimRight(s.cfg.SteamGridDB.BaseURL, "/"), endpoint, sgdbID, s.buildFilterQuery(""))
+		fallbackURL = fmt.Sprintf("%s/%s/game/%d?%s", baseURL, endpoint, sgdbID, s.buildFilterQuery(""))
 	}
 
 	negTTL := s.cfg.SteamGridDB.NegativeCacheTTL.Duration
@@ -232,29 +217,23 @@ func (s *Service) FetchMedia(
 		negTTL = 24 * time.Hour
 	}
 	gid := game.ID
-	storeNeg := func(workCtx context.Context) {
-		exp := s.nowFunc().Add(negTTL).Unix()
-		_ = s.cas.PutNegativeMediaAsset(workCtx, storage.MediaAsset{
-			CacheKey:       cacheKey,
-			GameID:         &gid,
-			Provider:       "steamgriddb",
-			Endpoint:       endpoint,
-			ProviderGameID: sgdbIDStr,
-			MediaType:      normType,
-			StatusCode:     http.StatusNotFound,
-			FetchedAt:      s.nowFunc().Unix(),
-			ExpiresAt:      &exp,
-		})
+	meta := storage.MetaCommitInfo{
+		CacheKey:       cacheKey,
+		GameID:         &gid,
+		Provider:       "steamgriddb",
+		Endpoint:       endpoint,
+		ProviderGameID: sgdbIDStr,
+		MediaType:      normType,
 	}
 
-	val, err := s.scheduler.Do(ctx, "sgdb-media:"+cacheKey, prio, 45*time.Second, func(workCtx context.Context) (any, error) {
+	return upstream.DoTyped(ctx, s.scheduler, "sgdb-media:"+cacheKey, prio, 45*time.Second, func(workCtx context.Context) (*storage.MediaAsset, error) {
 		statusCode, body, callErr := s.getJSONWithRetry(workCtx, primaryURL)
 		if callErr != nil {
 			return nil, callErr
 		}
 		if statusCode == http.StatusNotFound {
-			storeNeg(workCtx)
-			return (*storage.MediaAsset)(nil), nil
+			provutil.PutNegativeMediaAsset(workCtx, s.cas, s.nowFunc(), negTTL, meta)
+			return nil, nil
 		}
 		if statusCode != http.StatusOK {
 			return nil, fmt.Errorf("steamgriddb %s returned HTTP %d", endpoint, statusCode)
@@ -285,55 +264,16 @@ func (s *Service) FetchMedia(
 		}
 
 		if !ok || best == nil {
-			storeNeg(workCtx)
-			return (*storage.MediaAsset)(nil), nil
+			provutil.PutNegativeMediaAsset(workCtx, s.cas, s.nowFunc(), negTTL, meta)
+			return nil, nil
 		}
 
-		// Validate CDN artwork URL against SteamGridDB HTTPS allowlist before downloading.
-		trimmedURL := strings.TrimSpace(best.URL)
-		parsedURL, uerr := url.Parse(trimmedURL)
-		if uerr != nil || !upstream.IsAllowedDomainURL(parsedURL.Scheme, parsedURL.Hostname(), s.allowedDomains, s.allowLoopback) {
-			return nil, fmt.Errorf("blocked unsafe steamgriddb media url")
-		}
-
-		req, err := http.NewRequestWithContext(workCtx, http.MethodGet, trimmedURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("User-Agent", "RetroCache/0.1")
-
-		// Use clean mediaClient with NO Authorization header.
-		resp, err := s.mediaClient.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("steamgriddb media download failed: %s", logging.RedactString(err.Error()))
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode == http.StatusNotFound {
-			storeNeg(workCtx)
-			return (*storage.MediaAsset)(nil), nil
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("steamgriddb cdn returned HTTP %d", resp.StatusCode)
-		}
-
-		asset, commitErr := s.cas.CommitMediaFromReader(workCtx, resp.Body, resp.Header.Get("Content-Type"), pol.MaxFileBytes, cat, storage.MetaCommitInfo{
-			CacheKey:       cacheKey,
-			GameID:         &gid,
-			Provider:       "steamgriddb",
-			Endpoint:       endpoint,
-			ProviderGameID: sgdbIDStr,
-			MediaType:      normType,
-		})
-		if commitErr != nil {
-			return nil, commitErr
-		}
-		return asset, nil
+		return provutil.DownloadAndCommitCDNMedia(
+			workCtx, s.mediaClient, s.cas, best.URL,
+			s.allowedDomains, s.allowLoopback,
+			pol.MaxFileBytes, cat, meta, s.nowFunc(), negTTL,
+		)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return val.(*storage.MediaAsset), nil
 }
 
 func (s *Service) buildFilterQuery(dimensions string) string {
@@ -389,45 +329,21 @@ func (s *Service) persistSteamGridDBID(ctx context.Context, game *storage.Game, 
 }
 
 func (s *Service) getJSONWithRetry(ctx context.Context, targetURL string) (int, []byte, error) {
-	var lastErr error
-	for attempt := range 3 {
+	status, _, body, err := upstream.DoBytesWithRetry(ctx, s.apiClient, upstream.RetryOptions{
+		Provider:     "steamgriddb",
+		MaxAttempts:  3,
+		MaxBodyBytes: maxAPIResponseBytes,
+		Logger:       s.logger,
+	}, func(ctx context.Context, _ int) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
-			return 0, nil, fmt.Errorf("build steamgriddb request: %s", logging.RedactString(err.Error()))
+			return nil, err
 		}
 		req.Header.Set("Authorization", "Bearer "+s.cfg.SteamGridDB.APIKey)
 		req.Header.Set("Accept", "application/json")
-		req.Header.Set("User-Agent", "RetroCache/0.1")
-
-		resp, err := s.apiClient.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("steamgriddb request failed: %s", logging.RedactString(err.Error()))
-			if ctx.Err() != nil {
-				return 0, nil, ctx.Err()
-			}
-			continue
-		}
-
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-
-		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < 2 {
-			backoff := time.Duration(400+rand.IntN(600)) * time.Millisecond * time.Duration(attempt+1)
-			s.logger.Warn("steamgriddb transient error, backing off", "status", resp.StatusCode, "backoff", backoff)
-			select {
-			case <-time.After(backoff):
-				continue
-			case <-ctx.Done():
-				return 0, nil, ctx.Err()
-			}
-		}
-		return resp.StatusCode, body, nil
-	}
-	return 0, nil, lastErr
+		return req, nil
+	})
+	return status, body, err
 }
 
 func (s *Service) putNegativeRaw(ctx context.Context, cacheKey, endpoint string, now time.Time, ttl time.Duration) {
@@ -443,9 +359,4 @@ func (s *Service) putNegativeRaw(ctx context.Context, cacheKey, endpoint string,
 		FetchedAt:    now.Unix(),
 		ExpiresAt:    &exp,
 	})
-}
-
-func sha256Hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
 }

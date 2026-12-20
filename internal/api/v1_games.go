@@ -120,17 +120,7 @@ func (s *Server) handleGameLookup(w http.ResponseWriter, r *http.Request) {
 	forceRefresh := parseBoolDefault(q.Get("refresh"), false) || strings.Contains(strings.ToLower(r.Header.Get("Cache-Control")), "no-cache")
 	providerOverride := splitCSVParam(q.Get("providers"))
 
-	var (
-		game        *storage.Game
-		cacheStatus string
-		matchType   string
-		err         error
-	)
-	if s.agg != nil {
-		game, cacheStatus, matchType, err = s.agg.LookupGameV1WithMatch(r.Context(), lq, allowFetch, forceRefresh, providerOverride)
-	} else {
-		game, cacheStatus, matchType, err = s.ss.LookupGameV1WithMatch(r.Context(), lq, allowFetch, forceRefresh)
-	}
+	game, cacheStatus, matchType, err := s.agg.LookupGameV1WithMatch(r.Context(), lq, allowFetch, forceRefresh, providerOverride)
 	s.setQuotaHeaders(w)
 	if err != nil {
 		if qErr, ok := upstream.IsQuotaCircuitOpen(err); ok {
@@ -263,18 +253,9 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Cache miss: optionally fetch up to maxBatchInlineFetches items inline if req.Fetch is true.
-		if req.Fetch && inlineFetches < maxBatchInlineFetches {
+		if req.Fetch && inlineFetches < maxBatchInlineFetches && s.agg != nil {
 			inlineFetches++
-			var (
-				fetched *storage.Game
-				status  string
-				ferr    error
-			)
-			if s.agg != nil {
-				fetched, status, ferr = s.agg.LookupGameV1(r.Context(), queries[i], true, false, nil)
-			} else if s.ss != nil {
-				fetched, status, ferr = s.ss.LookupGameV1(r.Context(), queries[i], true, false)
-			}
+			fetched, status, ferr := s.agg.LookupGameV1(r.Context(), queries[i], true, false, nil)
 			if ferr != nil {
 				code := "upstream_error"
 				var retry int64
@@ -528,18 +509,11 @@ func (s *Server) handleGetGameMedia(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Default fetch=true whenever any enabled provider can supply this game's media type.
-	defaultFetch := game.ScreenScraperID != nil && *game.ScreenScraperID > 0
-	if s.agg != nil {
-		defaultFetch = s.agg.HasAnyMediaProvider(game, mediaType)
-	}
+	defaultFetch := s.agg.HasAnyMediaProvider(game, mediaType)
 	allowFetch := parseBoolDefault(r.URL.Query().Get("fetch"), defaultFetch)
 	region := r.URL.Query().Get("region")
 
-	if s.agg != nil {
-		s.agg.ServeGameMediaV1(w, r, game, mediaType, region, allowFetch)
-		return
-	}
-	s.ss.ServeGameMediaV1(w, r, game, mediaType, region, allowFetch)
+	s.agg.ServeGameMediaV1(w, r, game, mediaType, region, allowFetch)
 }
 
 func splitCSVParam(raw string) []string {

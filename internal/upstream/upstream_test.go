@@ -219,20 +219,21 @@ func TestQuotaGuardPersistenceAndBreakers(t *testing.T) {
 	}
 }
 
-func TestIsAllowedScreenScraperURL(t *testing.T) {
-	if !upstream.IsAllowedScreenScraperURL("https", "api.screenscraper.fr", false) {
+func TestIsAllowedDomainURL(t *testing.T) {
+	ssDomains := []string{"screenscraper.fr"}
+	if !upstream.IsAllowedDomainURL("https", "api.screenscraper.fr", ssDomains, false) {
 		t.Fatal("expected https://api.screenscraper.fr to be allowed")
 	}
-	if !upstream.IsAllowedScreenScraperURL("https", "neoclone.screenscraper.fr", false) {
+	if !upstream.IsAllowedDomainURL("https", "neoclone.screenscraper.fr", ssDomains, false) {
 		t.Fatal("expected https://neoclone.screenscraper.fr to be allowed")
 	}
-	if upstream.IsAllowedScreenScraperURL("http", "api.screenscraper.fr", false) {
+	if upstream.IsAllowedDomainURL("http", "api.screenscraper.fr", ssDomains, false) {
 		t.Fatal("expected plain http to be rejected")
 	}
-	if upstream.IsAllowedScreenScraperURL("https", "evil.screenscraper.fr.attacker.com", false) {
+	if upstream.IsAllowedDomainURL("https", "evil.screenscraper.fr.attacker.com", ssDomains, false) {
 		t.Fatal("expected spoofed suffix host to be rejected")
 	}
-	if upstream.IsAllowedScreenScraperURL("https", "127.0.0.1", false) {
+	if upstream.IsAllowedDomainURL("https", "127.0.0.1", ssDomains, false) {
 		t.Fatal("expected loopback to be rejected when AllowLoopback=false")
 	}
 }

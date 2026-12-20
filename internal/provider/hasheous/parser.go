@@ -137,6 +137,28 @@ func ExtractUpsertInput(
 	title := strings.TrimSpace(resp.Name)
 	var year, publisher string
 	romSeen := map[string]struct{}{}
+	addRomHash := func(rawCRC, rawMD5, rawSHA1, rawName string, size int64) {
+		crc := storage.NormalizeCRC32(rawCRC)
+		md5 := storage.NormalizeHexLower(rawMD5)
+		sha1 := storage.NormalizeHexLower(rawSHA1)
+		fname := strings.TrimSpace(rawName)
+		if crc == "" && md5 == "" && sha1 == "" && fname == "" {
+			return
+		}
+		dedupKey := crc + "|" + md5 + "|" + sha1 + "|" + strings.ToLower(fname)
+		if _, exists := romSeen[dedupKey]; exists {
+			return
+		}
+		romSeen[dedupKey] = struct{}{}
+		in.RomHashes = append(in.RomHashes, storage.RomHash{
+			CRC32:       crc,
+			MD5:         md5,
+			SHA1:        sha1,
+			RomSize:     size,
+			RomFilename: fname,
+			Source:      "hasheous",
+		})
+	}
 
 	for _, sig := range orderedSigs {
 		if title == "" && strings.TrimSpace(sig.Game.Name) != "" {
@@ -155,43 +177,12 @@ func ExtractUpsertInput(
 				sysSlug = resolved
 			}
 		}
-
-		crc := storage.NormalizeCRC32(sig.Rom.CRC)
-		md5 := storage.NormalizeHexLower(sig.Rom.MD5)
-		sha1 := storage.NormalizeHexLower(sig.Rom.SHA1)
-		fname := strings.TrimSpace(sig.Rom.Name)
-		if crc != "" || md5 != "" || sha1 != "" || fname != "" {
-			dedupKey := crc + "|" + md5 + "|" + sha1 + "|" + strings.ToLower(fname)
-			if _, exists := romSeen[dedupKey]; !exists {
-				romSeen[dedupKey] = struct{}{}
-				in.RomHashes = append(in.RomHashes, storage.RomHash{
-					CRC32:       crc,
-					MD5:         md5,
-					SHA1:        sha1,
-					RomSize:     sig.Rom.Size,
-					RomFilename: fname,
-					Source:      "hasheous",
-				})
-			}
-		}
+		addRomHash(sig.Rom.CRC, sig.Rom.MD5, sig.Rom.SHA1, sig.Rom.Name, sig.Rom.Size)
 	}
 
 	// Ensure the queried hash is always recorded alongside returned signature hashes.
 	if reqQuery.CRC32 != "" || reqQuery.MD5 != "" || reqQuery.SHA1 != "" {
-		crc := storage.NormalizeCRC32(reqQuery.CRC32)
-		md5 := storage.NormalizeHexLower(reqQuery.MD5)
-		sha1 := storage.NormalizeHexLower(reqQuery.SHA1)
-		dedupKey := crc + "|" + md5 + "|" + sha1 + "|" + strings.ToLower(strings.TrimSpace(reqQuery.RomFilename))
-		if _, exists := romSeen[dedupKey]; !exists {
-			in.RomHashes = append(in.RomHashes, storage.RomHash{
-				CRC32:       crc,
-				MD5:         md5,
-				SHA1:        sha1,
-				RomSize:     reqQuery.RomSize,
-				RomFilename: reqQuery.RomFilename,
-				Source:      "hasheous",
-			})
-		}
+		addRomHash(reqQuery.CRC32, reqQuery.MD5, reqQuery.SHA1, reqQuery.RomFilename, reqQuery.RomSize)
 	}
 
 	// Extract mapped external provider IDs (the "Rosetta Stone" bridge).

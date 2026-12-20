@@ -158,9 +158,3 @@ func AppendURLHost(domains []string, rawURL string) []string {
 	}
 	return out
 }
-
-// IsAllowedScreenScraperURL validates that an outbound host belongs to *.screenscraper.fr over HTTPS
-// (or loopback when AllowLoopback is enabled for local mock testing).
-func IsAllowedScreenScraperURL(scheme, host string, allowLoopback bool) bool {
-	return IsAllowedDomainURL(scheme, host, []string{"screenscraper.fr"}, allowLoopback)
-}

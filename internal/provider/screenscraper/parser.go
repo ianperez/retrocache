@@ -2,10 +2,12 @@ package screenscraper
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -209,26 +211,17 @@ type RomEntry struct {
 
 // EffectiveCRC returns romcrc when present, falling back to crc.
 func (r RomEntry) EffectiveCRC() string {
-	if s := strings.TrimSpace(string(r.RomCRC)); s != "" {
-		return s
-	}
-	return strings.TrimSpace(string(r.CRC))
+	return cmp.Or(strings.TrimSpace(string(r.RomCRC)), strings.TrimSpace(string(r.CRC)))
 }
 
 // EffectiveMD5 returns rommd5 when present, falling back to md5.
 func (r RomEntry) EffectiveMD5() string {
-	if s := strings.TrimSpace(string(r.RomMD5)); s != "" {
-		return s
-	}
-	return strings.TrimSpace(string(r.MD5))
+	return cmp.Or(strings.TrimSpace(string(r.RomMD5)), strings.TrimSpace(string(r.MD5)))
 }
 
 // EffectiveSHA1 returns romsha1 when present, falling back to sha1.
 func (r RomEntry) EffectiveSHA1() string {
-	if s := strings.TrimSpace(string(r.RomSHA1)); s != "" {
-		return s
-	}
-	return strings.TrimSpace(string(r.SHA1))
+	return cmp.Or(strings.TrimSpace(string(r.RomSHA1)), strings.TrimSpace(string(r.SHA1)))
 }
 
 // ParseEnvelope parses a ScreenScraper JSON or XML response and validates that it is
@@ -366,10 +359,7 @@ func ExtractUpsertInput(
 	}
 	if jeu.Note != nil {
 		if n, err := strconv.ParseFloat(strings.TrimSpace(string(jeu.Note.Text)), 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 0 {
-			norm := n / 20.0
-			if norm > 1.0 {
-				norm = 1.0
-			}
+			norm := min(n/20.0, 1.0)
 			in.Rating = &norm
 		}
 	}
@@ -415,54 +405,42 @@ func ParseMediaParam(raw string) (string, string) {
 	return s, ""
 }
 
-func pickRegionText(items []RegionText, preferred []string) (string, string) {
+func pickPreferredText[T any](items []T, preferred []string, getKey, getText func(T) string) (string, string) {
 	if len(items) == 0 {
 		return "", ""
 	}
 	for _, pref := range preferred {
 		for _, item := range items {
-			if strings.EqualFold(strings.TrimSpace(string(item.Region)), pref) && strings.TrimSpace(string(item.Text)) != "" {
-				return strings.TrimSpace(string(item.Text)), strings.ToLower(strings.TrimSpace(string(item.Region)))
+			if txt := strings.TrimSpace(getText(item)); txt != "" && strings.EqualFold(strings.TrimSpace(getKey(item)), pref) {
+				return txt, strings.ToLower(strings.TrimSpace(getKey(item)))
 			}
 		}
 	}
 	for _, item := range items {
-		if strings.TrimSpace(string(item.Text)) != "" {
-			return strings.TrimSpace(string(item.Text)), strings.ToLower(strings.TrimSpace(string(item.Region)))
+		if txt := strings.TrimSpace(getText(item)); txt != "" {
+			return txt, strings.ToLower(strings.TrimSpace(getKey(item)))
 		}
 	}
 	return "", ""
 }
 
+func pickRegionText(items []RegionText, preferred []string) (string, string) {
+	return pickPreferredText(items, preferred, func(r RegionText) string { return string(r.Region) }, func(r RegionText) string { return string(r.Text) })
+}
+
 func pickLangText(items []LangText, preferred []string) string {
-	if len(items) == 0 {
-		return ""
-	}
-	for _, pref := range preferred {
-		for _, item := range items {
-			if strings.EqualFold(strings.TrimSpace(string(item.Langue)), pref) && strings.TrimSpace(string(item.Text)) != "" {
-				return strings.TrimSpace(string(item.Text))
-			}
-		}
-	}
-	for _, item := range items {
-		if strings.TrimSpace(string(item.Text)) != "" {
-			return strings.TrimSpace(string(item.Text))
-		}
-	}
-	return ""
+	txt, _ := pickPreferredText(items, preferred, func(l LangText) string { return string(l.Langue) }, func(l LangText) string { return string(l.Text) })
+	return txt
 }
 
 func matchesPreferred(val string, preferred []string) bool {
 	if len(preferred) == 0 {
 		return true
 	}
-	for _, p := range preferred {
-		if strings.EqualFold(strings.TrimSpace(val), p) {
-			return true
-		}
-	}
-	return false
+	trimmed := strings.TrimSpace(val)
+	return slices.ContainsFunc(preferred, func(p string) bool {
+		return strings.EqualFold(trimmed, p)
+	})
 }
 
 func preview(b []byte) string {

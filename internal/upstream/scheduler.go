@@ -61,10 +61,32 @@ func NewScheduler(
 
 	// Start 2 bounded background workers for stale-while-revalidate refreshes.
 	for range 2 {
-		s.swrWG.Add(1)
-		go s.swrWorker()
+		s.swrWG.Go(s.swrWorker)
 	}
 	return s
+}
+
+// DoTyped is a type-safe wrapper around Scheduler.Do eliminating wrapper structs and type assertions.
+func DoTyped[T any](
+	reqCtx context.Context,
+	s *Scheduler,
+	key string,
+	prio Priority,
+	taskTimeout time.Duration,
+	fn func(ctx context.Context) (T, error),
+) (T, error) {
+	val, err := s.Do(reqCtx, key, prio, taskTimeout, func(ctx context.Context) (any, error) {
+		return fn(ctx)
+	})
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	if val == nil {
+		var zero T
+		return zero, nil
+	}
+	return val.(T), nil
 }
 
 // SetMaxThreads adjusts the upstream concurrency limit dynamically (e.g. from ssuserInfos).
@@ -174,7 +196,6 @@ func (s *Scheduler) EnqueueSWR(key string, fn func(ctx context.Context) error) b
 }
 
 func (s *Scheduler) swrWorker() {
-	defer s.swrWG.Done()
 	for {
 		select {
 		case <-s.rootCtx.Done():

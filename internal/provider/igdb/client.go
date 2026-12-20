@@ -2,21 +2,16 @@ package igdb
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
-	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ianperez/retrocache/internal/config"
-	"github.com/ianperez/retrocache/internal/logging"
+	"github.com/ianperez/retrocache/internal/provider/internal/provutil"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
 )
@@ -131,7 +126,7 @@ func (s *Service) LookupGame(
 
 	if igdbID > 0 {
 		apicalypse = fmt.Sprintf("fields %s; where id = %d; limit 1;", gameFields, igdbID)
-		cacheKey = sha256Hex(fmt.Sprintf("igdb|games|id|%d", igdbID))
+		cacheKey = provutil.SHA256Hex(fmt.Sprintf("igdb|games|id|%d", igdbID))
 	} else {
 		// Title + platform fallback: require both a cleaned title and a valid IGDB platform ID.
 		rawTitle := ""
@@ -154,7 +149,7 @@ func (s *Service) LookupGame(
 		}
 		exactTitle = storage.NormalizeTitle(cleaned)
 		apicalypse = fmt.Sprintf(`search "%s"; fields %s; where platforms = (%d); limit 5;`, escaped, gameFields, platID)
-		cacheKey = sha256Hex(fmt.Sprintf("igdb|games|search|%d|%s", platID, exactTitle))
+		cacheKey = provutil.SHA256Hex(fmt.Sprintf("igdb|games|search|%d|%s", platID, exactTitle))
 	}
 
 	now := s.nowFunc()
@@ -173,6 +168,13 @@ func (s *Service) LookupGame(
 						targetSys = resolved
 					}
 				}
+				// Fast read-only path: skip write tx when raw already links to the matching game
+				// and the query carries no new ROM hashes to attach.
+				if raw.GameID != nil && q.CRC32 == "" && q.MD5 == "" && q.SHA1 == "" {
+					if g, gerr := s.store.GetGameByID(ctx, *raw.GameID); gerr == nil && g != nil && (targetSys == "" || g.SystemSlug == targetSys) {
+						return g, true, nil
+					}
+				}
 				if targetSys != "" {
 					up := ExtractUpsertInput(&rec, targetSys, q, raw.FetchedAt)
 					if gid, uerr := s.store.UpsertGame(ctx, up); uerr == nil {
@@ -184,11 +186,7 @@ func (s *Service) LookupGame(
 		}
 	}
 
-	type fetchOut struct {
-		game *storage.Game
-	}
-
-	val, err := s.scheduler.Do(ctx, "igdb:"+cacheKey, prio, 30*time.Second, func(workCtx context.Context) (any, error) {
+	game, err := upstream.DoTyped(ctx, s.scheduler, "igdb:"+cacheKey, prio, 30*time.Second, func(workCtx context.Context) (*storage.Game, error) {
 		records, statusCode, callErr := s.queryGames(workCtx, apicalypse)
 		if callErr != nil {
 			return nil, callErr
@@ -201,7 +199,7 @@ func (s *Service) LookupGame(
 
 		if statusCode == http.StatusNotFound || len(records) == 0 {
 			s.putNegativeRaw(workCtx, cacheKey, fetchNow, negTTL)
-			return &fetchOut{}, nil
+			return nil, nil
 		}
 
 		var chosen *GameRecord
@@ -232,7 +230,7 @@ func (s *Service) LookupGame(
 
 		if chosen == nil || chosen.ID <= 0 {
 			s.putNegativeRaw(workCtx, cacheKey, fetchNow, negTTL)
-			return &fetchOut{}, nil
+			return nil, nil
 		}
 
 		targetSys := sysSlug
@@ -269,23 +267,19 @@ func (s *Service) LookupGame(
 			FetchedAt:      fetchNow.Unix(),
 		}
 		_ = s.store.PutRawResponse(workCtx, rawRow)
-		idKey := sha256Hex(fmt.Sprintf("igdb|games|id|%d", chosen.ID))
+		idKey := provutil.SHA256Hex(fmt.Sprintf("igdb|games|id|%d", chosen.ID))
 		if idKey != cacheKey {
 			idRow := *rawRow
 			idRow.CacheKey = idKey
 			_ = s.store.PutRawResponse(workCtx, &idRow)
 		}
 
-		game, gerr := s.store.GetGameByID(workCtx, gameID)
-		if gerr != nil {
-			return nil, gerr
-		}
-		return &fetchOut{game: game}, nil
+		return s.store.GetGameByID(workCtx, gameID)
 	})
 	if err != nil {
 		return nil, false, err
 	}
-	return val.(*fetchOut).game, false, nil
+	return game, false, nil
 }
 
 // FetchMedia retrieves cover ("box-2D"), screenshot ("ss"), or artwork ("fanart") from IGDB
@@ -309,37 +303,19 @@ func (s *Service) FetchMedia(
 	}
 
 	igdbIDStr := strconv.FormatInt(*game.IGDBID, 10)
-	cacheKey := sha256Hex(fmt.Sprintf("igdb|media|%s|%s", igdbIDStr, strings.ToLower(normType)))
-	now := s.nowFunc()
+	cacheKey := provutil.SHA256Hex(fmt.Sprintf("igdb|media|%s|%s", igdbIDStr, strings.ToLower(normType)))
 
-	// Check existing cached or negative-cached asset.
-	if existingAsset, err := s.cas.LookupMediaAsset(ctx, cacheKey); err == nil && existingAsset != nil {
-		if existingAsset.StatusCode == http.StatusOK && existingAsset.Blob != nil {
-			return existingAsset, nil
-		}
-		if existingAsset.StatusCode == http.StatusNotFound && !existingAsset.IsExpired(now) {
-			return nil, nil
-		}
+	if asset, hit := provutil.LookupCachedMedia(ctx, s.cas, cacheKey, s.nowFunc()); hit {
+		return asset, nil
 	}
 
 	// Load cached IGDB GameRecord (or fetch /v4/games on demand for Hasheous-only games).
-	var rec *GameRecord
-	if raw, err := s.store.FindRawByGameID(ctx, "igdb", "games", igdbIDStr, "json"); err == nil && raw != nil {
-		var parsed GameRecord
-		if uerr := json.Unmarshal(raw.Body, &parsed); uerr == nil && parsed.ID > 0 {
-			rec = &parsed
-		}
-	}
+	rec := s.loadCachedRecord(ctx, igdbIDStr)
 	if rec == nil {
 		if _, _, err := s.LookupGame(ctx, storage.LookupQuery{IGDBID: *game.IGDBID, SystemSlug: game.SystemSlug}, game, prio); err != nil {
 			return nil, err
 		}
-		if raw, err := s.store.FindRawByGameID(ctx, "igdb", "games", igdbIDStr, "json"); err == nil && raw != nil {
-			var parsed GameRecord
-			if uerr := json.Unmarshal(raw.Body, &parsed); uerr == nil && parsed.ID > 0 {
-				rec = &parsed
-			}
-		}
+		rec = s.loadCachedRecord(ctx, igdbIDStr)
 	}
 
 	negTTL := s.cfg.IGDB.NegativeCacheTTL.Duration
@@ -347,146 +323,96 @@ func (s *Service) FetchMedia(
 		negTTL = 24 * time.Hour
 	}
 	gid := game.ID
-	storeNeg := func(workCtx context.Context) {
-		exp := s.nowFunc().Add(negTTL).Unix()
-		_ = s.cas.PutNegativeMediaAsset(workCtx, storage.MediaAsset{
-			CacheKey:       cacheKey,
-			GameID:         &gid,
-			Provider:       "igdb",
-			Endpoint:       "image",
-			ProviderGameID: igdbIDStr,
-			MediaType:      normType,
-			StatusCode:     http.StatusNotFound,
-			FetchedAt:      s.nowFunc().Unix(),
-			ExpiresAt:      &exp,
-		})
+	meta := storage.MetaCommitInfo{
+		CacheKey:       cacheKey,
+		GameID:         &gid,
+		Provider:       "igdb",
+		Endpoint:       "image",
+		ProviderGameID: igdbIDStr,
+		MediaType:      normType,
 	}
 
 	imageID, preset, ok := SelectMediaImage(rec, normType)
 	if !ok {
-		storeNeg(ctx)
+		provutil.PutNegativeMediaAsset(ctx, s.cas, s.nowFunc(), negTTL, meta)
 		return nil, nil
 	}
 
 	imgURL := fmt.Sprintf("%s/%s/%s.jpg", strings.TrimRight(s.cfg.IGDB.ImageBaseURL, "/"), preset, imageID)
-	parsedURL, err := url.Parse(imgURL)
-	if err != nil || !upstream.IsAllowedDomainURL(parsedURL.Scheme, parsedURL.Hostname(), s.allowedDomains, s.allowLoopback) {
-		return nil, fmt.Errorf("blocked unsafe igdb image url")
-	}
-
-	val, err := s.scheduler.Do(ctx, "igdb-media:"+cacheKey, prio, 45*time.Second, func(workCtx context.Context) (any, error) {
-		req, err := http.NewRequestWithContext(workCtx, http.MethodGet, imgURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("User-Agent", "RetroCache/0.1")
-
-		// Use clean mediaClient with NO Authorization or Client-ID headers.
-		resp, err := s.mediaClient.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("igdb media fetch failed: %s", logging.RedactString(err.Error()))
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode == http.StatusNotFound {
-			storeNeg(workCtx)
-			return (*storage.MediaAsset)(nil), nil
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("igdb image cdn returned HTTP %d", resp.StatusCode)
-		}
-
-		asset, commitErr := s.cas.CommitMediaFromReader(workCtx, resp.Body, resp.Header.Get("Content-Type"), pol.MaxFileBytes, cat, storage.MetaCommitInfo{
-			CacheKey:       cacheKey,
-			GameID:         &gid,
-			Provider:       "igdb",
-			Endpoint:       "image",
-			ProviderGameID: igdbIDStr,
-			MediaType:      normType,
-		})
-		if commitErr != nil {
-			return nil, commitErr
-		}
-		return asset, nil
+	return upstream.DoTyped(ctx, s.scheduler, "igdb-media:"+cacheKey, prio, 45*time.Second, func(workCtx context.Context) (*storage.MediaAsset, error) {
+		return provutil.DownloadAndCommitCDNMedia(
+			workCtx, s.mediaClient, s.cas, imgURL,
+			s.allowedDomains, s.allowLoopback,
+			pol.MaxFileBytes, cat, meta, s.nowFunc(), negTTL,
+		)
 	})
-	if err != nil {
-		return nil, err
+}
+
+func (s *Service) loadCachedRecord(ctx context.Context, igdbIDStr string) *GameRecord {
+	raw, err := s.store.FindRawByGameID(ctx, "igdb", "games", igdbIDStr, "json")
+	if err != nil || raw == nil {
+		return nil
 	}
-	return val.(*storage.MediaAsset), nil
+	var parsed GameRecord
+	if err := json.Unmarshal(raw.Body, &parsed); err != nil || parsed.ID <= 0 {
+		return nil
+	}
+	return &parsed
 }
 
 func (s *Service) queryGames(ctx context.Context, apicalypse string) ([]GameRecord, int, error) {
 	targetURL := strings.TrimRight(s.cfg.IGDB.BaseURL, "/") + "/games"
 	var (
-		lastErr     error
+		lastTok     string
 		retriedAuth bool
 	)
-	for attempt := range 4 {
+
+	status, _, body, err := upstream.DoBytesWithRetry(ctx, s.apiClient, upstream.RetryOptions{
+		Provider:     "igdb",
+		MaxAttempts:  4,
+		MaxBodyBytes: maxAPIResponseBytes,
+		BaseBackoff:  350 * time.Millisecond,
+		Jitter:       450 * time.Millisecond,
+		Logger:       s.logger,
+		ShouldRetry: func(resp *http.Response, _ int) (bool, bool) {
+			if resp.StatusCode == http.StatusUnauthorized && !retriedAuth {
+				retriedAuth = true
+				s.tokens.Invalidate(lastTok)
+				return true, false // immediate retry with refreshed token
+			}
+			return upstream.RetryOn429Or5xx(resp, 0)
+		},
+	}, func(ctx context.Context, _ int) (*http.Request, error) {
 		tok, err := s.tokens.Token(ctx)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
-
+		lastTok = tok
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, strings.NewReader(apicalypse))
 		if err != nil {
-			return nil, 0, fmt.Errorf("build igdb request: %s", logging.RedactString(err.Error()))
+			return nil, err
 		}
 		req.Header.Set("Client-ID", s.cfg.IGDB.ClientID)
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("Content-Type", "text/plain")
-		req.Header.Set("User-Agent", "RetroCache/0.1")
-
-		resp, err := s.apiClient.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("igdb request failed: %s", logging.RedactString(err.Error()))
-			if ctx.Err() != nil {
-				return nil, 0, ctx.Err()
-			}
-			continue
-		}
-
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-
-		// Single automatic token refresh on 401 Unauthorized.
-		if resp.StatusCode == http.StatusUnauthorized && !retriedAuth {
-			retriedAuth = true
-			s.tokens.Invalidate(tok)
-			lastErr = fmt.Errorf("igdb returned HTTP 401")
-			continue
-		}
-
-		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < 3 {
-			lastErr = fmt.Errorf("igdb returned HTTP %d", resp.StatusCode)
-			backoff := time.Duration(350+rand.IntN(450)) * time.Millisecond * time.Duration(attempt+1)
-			s.logger.Warn("igdb transient error, backing off", "status", resp.StatusCode, "backoff", backoff)
-			select {
-			case <-time.After(backoff):
-				continue
-			case <-ctx.Done():
-				return nil, 0, ctx.Err()
-			}
-		}
-
-		if resp.StatusCode == http.StatusNotFound {
-			return nil, http.StatusNotFound, nil
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, resp.StatusCode, fmt.Errorf("igdb returned HTTP %d", resp.StatusCode)
-		}
-
-		var records []GameRecord
-		if err := json.Unmarshal(body, &records); err != nil {
-			return nil, resp.StatusCode, fmt.Errorf("decode igdb games: %w", err)
-		}
-		return records, http.StatusOK, nil
+		return req, nil
+	})
+	if err != nil {
+		return nil, 0, err
 	}
-	return nil, 0, lastErr
+	if status == http.StatusNotFound {
+		return nil, http.StatusNotFound, nil
+	}
+	if status != http.StatusOK {
+		return nil, status, fmt.Errorf("igdb returned HTTP %d", status)
+	}
+
+	var records []GameRecord
+	if err := json.Unmarshal(body, &records); err != nil {
+		return nil, status, fmt.Errorf("decode igdb games: %w", err)
+	}
+	return records, http.StatusOK, nil
 }
 
 func (s *Service) putNegativeRaw(ctx context.Context, cacheKey string, now time.Time, ttl time.Duration) {
@@ -502,9 +428,4 @@ func (s *Service) putNegativeRaw(ctx context.Context, cacheKey string, now time.
 		FetchedAt:    now.Unix(),
 		ExpiresAt:    &exp,
 	})
-}
-
-func sha256Hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
 }

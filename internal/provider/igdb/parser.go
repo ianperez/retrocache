@@ -4,22 +4,18 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
+	"math"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ianperez/retrocache/internal/provider/internal/provutil"
 	"github.com/ianperez/retrocache/internal/storage"
 )
 
 const gameFields = "id,name,alternative_names.name,summary,first_release_date,genres.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,total_rating,rating,platforms,cover.image_id,screenshots.image_id,artworks.image_id,game_modes.name,multiplayer_modes.offlinemax,multiplayer_modes.onlinemax,game_type.type"
 
-var (
-	validImageIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
-	parenTagsRe    = regexp.MustCompile(`\s*[\(\[][^\)\]]*[\)\]]`)
-	trailingArtRe  = regexp.MustCompile(`(?i)^(.+?),\s*(the|a|an)(?:\s*$|(\s+-\s+|\s*:\s*)(.*))$`)
-)
+var validImageIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 // GameRecord represents a game object returned by IGDB v4 POST /v4/games.
 type GameRecord struct {
@@ -124,32 +120,7 @@ func EscapeApicalypseString(raw string) string {
 // CleanSearchTitle strips ROM extensions, No-Intro/Redump region/revision tags, and reorders
 // anchored trailing articles (", The") so search queries match IGDB cleanly.
 func CleanSearchTitle(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	// Strip file extension if it looks like a ROM filename.
-	ext := strings.ToLower(filepath.Ext(s))
-	switch ext {
-	case ".zip", ".7z", ".sfc", ".smc", ".nes", ".gb", ".gbc", ".gba", ".nds", ".3ds",
-		".n64", ".z64", ".v64", ".iso", ".cue", ".bin", ".chd", ".rvz", ".cso", ".pbp",
-		".md", ".gen", ".sms", ".gg", ".pce", ".ngp", ".ws", ".wsc", ".rom":
-		s = strings.TrimSuffix(s, filepath.Ext(s))
-	}
-	s = strings.TrimSpace(parenTagsRe.ReplaceAllString(s, ""))
-	if m := trailingArtRe.FindStringSubmatch(s); len(m) == 5 {
-		mainPart := strings.TrimSpace(m[1])
-		art := strings.TrimSpace(m[2])
-		sep := m[3]
-		rest := strings.TrimSpace(m[4])
-		if mainPart != "" && !strings.HasPrefix(strings.ToLower(mainPart), strings.ToLower(art)+" ") {
-			s = art + " " + mainPart
-			if sep != "" && rest != "" {
-				s += sep + rest
-			}
-		}
-	}
-	return strings.TrimSpace(s)
+	return provutil.CleanSearchTitle(raw)
 }
 
 // ExtractUpsertInput converts an IGDB GameRecord into a canonical storage.UpsertGameInput
@@ -257,18 +228,7 @@ func mapIGDBGameType(gameTypeName string) string {
 }
 
 func clampRating(v float64) float64 {
-	if v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	// Round to 4 decimal places for clean JSON output.
-	rounded, err := strconv.ParseFloat(fmt.Sprintf("%.4f", v), 64)
-	if err != nil {
-		return v
-	}
-	return rounded
+	return math.Round(max(0.0, min(1.0, v))*10000) / 10000
 }
 
 // SelectMediaImage picks the validated IGDB image_id and size preset for a normalized media type.

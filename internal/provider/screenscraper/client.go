@@ -2,18 +2,13 @@ package screenscraper
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/ianperez/retrocache/internal/config"
-	"github.com/ianperez/retrocache/internal/logging"
 	"github.com/ianperez/retrocache/internal/upstream"
 )
 
@@ -28,7 +23,6 @@ type UpstreamResponse struct {
 type Client struct {
 	cfg        *config.Config
 	httpClient *http.Client
-	scheduler  *upstream.Scheduler
 	quota      *upstream.QuotaGuard
 	logger     *slog.Logger
 }
@@ -37,7 +31,6 @@ type Client struct {
 func NewClient(
 	cfg *config.Config,
 	httpClient *http.Client,
-	scheduler *upstream.Scheduler,
 	quota *upstream.QuotaGuard,
 	logger *slog.Logger,
 ) *Client {
@@ -47,7 +40,6 @@ func NewClient(
 	return &Client{
 		cfg:        cfg,
 		httpClient: httpClient,
-		scheduler:  scheduler,
 		quota:      quota,
 		logger:     logger,
 	}
@@ -109,127 +101,47 @@ func hasClientDevCreds(q url.Values) bool {
 	return q.Get("devid") != "" && q.Get("devpassword") != ""
 }
 
+func (c *Client) retryOpts(maxBodyBytes int64) upstream.RetryOptions {
+	return upstream.RetryOptions{
+		Provider:     "screenscraper",
+		MaxAttempts:  3,
+		MaxBodyBytes: maxBodyBytes,
+		ShouldRetry:  upstream.RetryOn429Only,
+		Logger:       c.logger,
+	}
+}
+
 // FetchAPI executes a metadata endpoint call (e.g. "jeuInfos.php") with 429 jittered retry
 // and quota/circuit-breaker tracking.
 func (c *Client) FetchAPI(ctx context.Context, endpoint string, params url.Values) (*UpstreamResponse, error) {
 	targetURL := fmt.Sprintf("%s/%s?%s", strings.TrimRight(c.cfg.ScreenScraper.BaseURL, "/"), endpoint, params.Encode())
-	return c.doWithRetry(ctx, targetURL)
+	status, hdr, body, err := upstream.DoBytesWithRetry(ctx, c.httpClient, c.retryOpts(16<<20), func(ctx context.Context, _ int) (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if c.quota != nil {
+		c.quota.RecordUpstreamStatus(ctx, status)
+	}
+	return &UpstreamResponse{
+		StatusCode:  status,
+		ContentType: hdr.Get("Content-Type"),
+		Body:        body,
+	}, nil
 }
 
 // OpenMediaStream opens an upstream media HTTP response (for /api2/media*.php or /medias/*)
 // with 429 jittered retry and quota/circuit-breaker recording. Caller must close resp.Body.
 func (c *Client) OpenMediaStream(ctx context.Context, targetURL string) (*http.Response, error) {
-	var lastErr error
-	for attempt := range 3 {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-		if err != nil {
-			return nil, redactError(err)
-		}
-		req.Header.Set("User-Agent", "RetroCache/0.1")
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			err = redactError(err)
-			lastErr = err
-			if ctx.Err() != nil {
-				return nil, err
-			}
-			continue
-		}
-
-		if resp.StatusCode == http.StatusTooManyRequests && attempt < 2 {
-			_ = resp.Body.Close()
-			backoff := time.Duration(400+rand.IntN(600)) * time.Millisecond * time.Duration(attempt+1)
-			c.logger.Warn("screenscraper 429 on media, backing off", "url", logging.RedactURL(targetURL), "backoff", backoff)
-			select {
-			case <-time.After(backoff):
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-
-		if c.quota != nil {
-			c.quota.RecordUpstreamStatus(ctx, resp.StatusCode)
-		}
-		return resp, nil
+	resp, err := upstream.DoWithRetry(ctx, c.httpClient, c.retryOpts(0), func(ctx context.Context, _ int) (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	})
+	if err != nil {
+		return nil, err
 	}
-	return nil, redactError(lastErr)
-}
-
-func (c *Client) doWithRetry(ctx context.Context, targetURL string) (*UpstreamResponse, error) {
-	var lastErr error
-	for attempt := range 3 {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-		if err != nil {
-			return nil, redactError(err)
-		}
-		req.Header.Set("User-Agent", "RetroCache/0.1")
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			err = redactError(err)
-			lastErr = err
-			if ctx.Err() != nil {
-				return nil, err
-			}
-			continue
-		}
-
-		// Cap metadata responses at 16 MiB (systemesListe.php can be a few MiB).
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			lastErr = redactError(readErr)
-			continue
-		}
-
-		if resp.StatusCode == http.StatusTooManyRequests && attempt < 2 {
-			backoff := time.Duration(400+rand.IntN(600)) * time.Millisecond * time.Duration(attempt+1)
-			c.logger.Warn("screenscraper 429, applying jittered backoff", "url", logging.RedactURL(targetURL), "backoff", backoff)
-			select {
-			case <-time.After(backoff):
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-
-		if c.quota != nil {
-			c.quota.RecordUpstreamStatus(ctx, resp.StatusCode)
-		}
-		return &UpstreamResponse{
-			StatusCode:  resp.StatusCode,
-			ContentType: resp.Header.Get("Content-Type"),
-			Body:        body,
-		}, nil
+	if c.quota != nil {
+		c.quota.RecordUpstreamStatus(ctx, resp.StatusCode)
 	}
-	return nil, redactError(lastErr)
-}
-
-type redactedError struct {
-	msg string
-	err error
-}
-
-func (e *redactedError) Error() string { return e.msg }
-func (e *redactedError) Unwrap() error { return e.err }
-
-func redactError(err error) error {
-	if err == nil {
-		return nil
-	}
-	var uerr *url.Error
-	if errors.As(err, &uerr) {
-		return &url.Error{
-			Op:  uerr.Op,
-			URL: logging.RedactURL(uerr.URL),
-			Err: redactError(uerr.Err),
-		}
-	}
-	redacted := logging.RedactString(err.Error())
-	if redacted != err.Error() {
-		return &redactedError{msg: redacted, err: err}
-	}
-	return err
+	return resp, nil
 }

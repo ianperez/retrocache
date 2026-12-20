@@ -3,20 +3,16 @@ package hasheous
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
-	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ianperez/retrocache/internal/config"
-	"github.com/ianperez/retrocache/internal/logging"
+	"github.com/ianperez/retrocache/internal/provider/internal/provutil"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
 )
@@ -89,7 +85,7 @@ func (s *Service) LookupByHash(
 	}
 
 	now := s.nowFunc()
-	ck := buildCacheKey(sha1, md5, crc)
+	ck := provutil.SHA256Hex("hasheous|lookupByHash|" + sha1 + "|" + md5 + "|" + crc)
 
 	// 1. Check cached Hasheous response (including negative cache).
 	if raw, err := s.store.GetRawResponse(ctx, ck); err == nil && raw != nil {
@@ -117,12 +113,11 @@ func (s *Service) LookupByHash(
 	}
 
 	// 2. Execute upstream call via scheduler (singleflight + rate limit + priority).
-	payload := hashLookupPayload{
+	payloadBytes, err := json.Marshal(hashLookupPayload{
 		MD5:  md5,
 		SHA1: sha1,
 		CRC:  strings.ToLower(crc),
-	}
-	payloadBytes, err := json.Marshal(payload)
+	})
 	if err != nil {
 		return nil, false, err
 	}
@@ -130,12 +125,21 @@ func (s *Service) LookupByHash(
 	targetURL := strings.TrimRight(s.cfg.Hasheous.BaseURL, "/") +
 		"/api/v1/Lookup/ByHash?returnAllSources=true&returnFields=Signatures,Metadata,Attributes"
 
-	type fetchOut struct {
-		game *storage.Game
-	}
-
-	val, err := s.scheduler.Do(ctx, "hasheous:"+ck, prio, 30*time.Second, func(workCtx context.Context) (any, error) {
-		statusCode, body, callErr := s.postWithRetry(workCtx, targetURL, payloadBytes)
+	game, err := upstream.DoTyped(ctx, s.scheduler, "hasheous:"+ck, prio, 30*time.Second, func(workCtx context.Context) (*storage.Game, error) {
+		statusCode, _, body, callErr := upstream.DoBytesWithRetry(workCtx, s.httpClient, upstream.RetryOptions{
+			Provider:     "hasheous",
+			MaxAttempts:  3,
+			MaxBodyBytes: maxResponseBytes,
+			Logger:       s.logger,
+		}, func(ctx context.Context, _ int) (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payloadBytes))
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Accept", "application/json; x-api-version=1.0")
+			req.Header.Set("Content-Type", "application/json; x-api-version=1.0")
+			return req, nil
+		})
 		if callErr != nil {
 			return nil, callErr
 		}
@@ -148,21 +152,9 @@ func (s *Service) LookupByHash(
 
 		// Defensively treat 404, 204, or empty/null 200 payload as negative miss.
 		if statusCode == http.StatusNotFound || statusCode == http.StatusNoContent {
-			exp := fetchNow.Add(negTTL).Unix()
-			_ = s.store.PutRawResponse(workCtx, &storage.RawResponse{
-				CacheKey:     ck,
-				Provider:     "hasheous",
-				Endpoint:     "lookupByHash",
-				OutputFormat: "json",
-				StatusCode:   http.StatusNotFound,
-				ContentType:  "application/json",
-				Body:         []byte(`{"found":false}`),
-				FetchedAt:    fetchNow.Unix(),
-				ExpiresAt:    &exp,
-			})
-			return &fetchOut{}, nil
+			s.putNegativeRaw(workCtx, ck, fetchNow, negTTL)
+			return nil, nil
 		}
-
 		if statusCode != http.StatusOK {
 			return nil, fmt.Errorf("hasheous returned HTTP %d", statusCode)
 		}
@@ -172,36 +164,14 @@ func (s *Service) LookupByHash(
 			return nil, parseErr
 		}
 		if parsed == nil {
-			exp := fetchNow.Add(negTTL).Unix()
-			_ = s.store.PutRawResponse(workCtx, &storage.RawResponse{
-				CacheKey:     ck,
-				Provider:     "hasheous",
-				Endpoint:     "lookupByHash",
-				OutputFormat: "json",
-				StatusCode:   http.StatusNotFound,
-				ContentType:  "application/json",
-				Body:         []byte(`{"found":false}`),
-				FetchedAt:    fetchNow.Unix(),
-				ExpiresAt:    &exp,
-			})
-			return &fetchOut{}, nil
+			s.putNegativeRaw(workCtx, ck, fetchNow, negTTL)
+			return nil, nil
 		}
 
 		up := ExtractUpsertInput(parsed, q, s.systems, fetchNow.Unix())
 		if up.CanonicalTitle == "" {
-			exp := fetchNow.Add(negTTL).Unix()
-			_ = s.store.PutRawResponse(workCtx, &storage.RawResponse{
-				CacheKey:     ck,
-				Provider:     "hasheous",
-				Endpoint:     "lookupByHash",
-				OutputFormat: "json",
-				StatusCode:   http.StatusNotFound,
-				ContentType:  "application/json",
-				Body:         []byte(`{"found":false}`),
-				FetchedAt:    fetchNow.Unix(),
-				ExpiresAt:    &exp,
-			})
-			return &fetchOut{}, nil
+			s.putNegativeRaw(workCtx, ck, fetchNow, negTTL)
+			return nil, nil
 		}
 
 		gameID, upsertErr := s.store.UpsertGame(workCtx, up)
@@ -227,62 +197,25 @@ func (s *Service) LookupByHash(
 			FetchedAt:      fetchNow.Unix(),
 		})
 
-		game, gerr := s.store.GetGameByID(workCtx, gameID)
-		if gerr != nil {
-			return nil, gerr
-		}
-		return &fetchOut{game: game}, nil
+		return s.store.GetGameByID(workCtx, gameID)
 	})
 	if err != nil {
 		return nil, false, err
 	}
-	out := val.(*fetchOut)
-	return out.game, false, nil
+	return game, false, nil
 }
 
-func (s *Service) postWithRetry(ctx context.Context, targetURL string, payload []byte) (int, []byte, error) {
-	var lastErr error
-	for attempt := range 3 {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
-		if err != nil {
-			return 0, nil, fmt.Errorf("build hasheous request: %s", logging.RedactString(err.Error()))
-		}
-		req.Header.Set("Accept", "application/json; x-api-version=1.0")
-		req.Header.Set("Content-Type", "application/json; x-api-version=1.0")
-		req.Header.Set("User-Agent", "RetroCache/0.1")
-
-		resp, err := s.httpClient.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("hasheous request failed: %s", logging.RedactString(err.Error()))
-			if ctx.Err() != nil {
-				return 0, nil, ctx.Err()
-			}
-			continue
-		}
-
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
-		_ = resp.Body.Close()
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-
-		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < 2 {
-			backoff := time.Duration(400+rand.IntN(600)) * time.Millisecond * time.Duration(attempt+1)
-			s.logger.Warn("hasheous transient error, backing off", "status", resp.StatusCode, "backoff", backoff)
-			select {
-			case <-time.After(backoff):
-				continue
-			case <-ctx.Done():
-				return 0, nil, ctx.Err()
-			}
-		}
-		return resp.StatusCode, body, nil
-	}
-	return 0, nil, lastErr
-}
-
-func buildCacheKey(sha1, md5, crc string) string {
-	sum := sha256.Sum256([]byte("hasheous|lookupByHash|" + sha1 + "|" + md5 + "|" + crc))
-	return hex.EncodeToString(sum[:])
+func (s *Service) putNegativeRaw(ctx context.Context, cacheKey string, now time.Time, ttl time.Duration) {
+	exp := now.Add(ttl).Unix()
+	_ = s.store.PutRawResponse(ctx, &storage.RawResponse{
+		CacheKey:     cacheKey,
+		Provider:     "hasheous",
+		Endpoint:     "lookupByHash",
+		OutputFormat: "json",
+		StatusCode:   http.StatusNotFound,
+		ContentType:  "application/json",
+		Body:         []byte(`{"found":false}`),
+		FetchedAt:    now.Unix(),
+		ExpiresAt:    &exp,
+	})
 }

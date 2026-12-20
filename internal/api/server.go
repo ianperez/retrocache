@@ -54,6 +54,7 @@ func NewServer(
 	flusher *storage.HitFlusher,
 	systems *config.SystemRegistry,
 	ss *screenscraper.Service,
+	agg *provider.Aggregator,
 	quota *upstream.QuotaGuard,
 	logger *slog.Logger,
 ) *Server {
@@ -67,6 +68,7 @@ func NewServer(
 		flusher: flusher,
 		systems: systems,
 		ss:      ss,
+		agg:     agg,
 		quota:   quota,
 		logger:  logger,
 		mux:     http.NewServeMux(),
@@ -78,11 +80,6 @@ func NewServer(
 // SetTrickleManager attaches a TrickleManager for /v1/admin/prewarm and /v1/stats reporting.
 func (s *Server) SetTrickleManager(tm *prewarm.TrickleManager) {
 	s.trickle = tm
-}
-
-// SetAggregator attaches a multi-provider Aggregator for unified /v1/* metadata & media resolution.
-func (s *Server) SetAggregator(agg *provider.Aggregator) {
-	s.agg = agg
 }
 
 // SetMITMProvider attaches the active MITM manager for GET /v1/ca.crt and /v1/stats reporting.

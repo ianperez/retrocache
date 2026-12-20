@@ -16,6 +16,7 @@ import (
 	"github.com/ianperez/retrocache/internal/api"
 	"github.com/ianperez/retrocache/internal/config"
 	"github.com/ianperez/retrocache/internal/mitm"
+	"github.com/ianperez/retrocache/internal/provider"
 	"github.com/ianperez/retrocache/internal/provider/screenscraper"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
@@ -84,8 +85,9 @@ func TestAntiSpoofingAndAPIEndpoints(t *testing.T) {
 	quota := upstream.NewQuotaGuard(rootCtx, "screenscraper", store, 2, 20, nil, logger)
 	sched := upstream.NewScheduler(rootCtx, 2, 600, quota, logger)
 	ssHTTP := upstream.NewHTTPClient(upstream.TransportOptions{AllowLoopback: true, AddHopHeader: true})
-	ssClient := screenscraper.NewClient(cfg, ssHTTP, sched, quota, logger)
+	ssClient := screenscraper.NewClient(cfg, ssHTTP, quota, logger)
 	ssService := screenscraper.NewService(cfg, store, cas, flusher, systems, ssClient, sched, quota, logger)
+	agg := provider.NewAggregator(cfg, store, cas, flusher, systems, ssService, nil, nil, nil, logger)
 
 	mgr, err := mitm.NewManager(cfg, ssService, logger)
 	if err != nil {
@@ -109,7 +111,7 @@ func TestAntiSpoofingAndAPIEndpoints(t *testing.T) {
 		_ = store.Close()
 	}()
 
-	apiServer := api.NewServer(cfg, store, cas, flusher, systems, ssService, quota, logger)
+	apiServer := api.NewServer(cfg, store, cas, flusher, systems, ssService, agg, quota, logger)
 	apiServer.SetMITMProvider(mgr)
 	apiTS := httptest.NewServer(apiServer.Handler())
 	defer apiTS.Close()
@@ -176,7 +178,7 @@ func TestAntiSpoofingAndAPIEndpoints(t *testing.T) {
 	// 4. GET /v1/ca.crt when MITM disabled returns 404.
 	disabledCfg := *cfg
 	disabledCfg.MITM.Enabled = false
-	disabledAPI := api.NewServer(&disabledCfg, store, cas, flusher, systems, ssService, quota, logger)
+	disabledAPI := api.NewServer(&disabledCfg, store, cas, flusher, systems, ssService, agg, quota, logger)
 	rec := httptest.NewRecorder()
 	disabledAPI.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/ca.crt", nil))
 	if rec.Code != http.StatusNotFound {

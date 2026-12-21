@@ -53,11 +53,11 @@ func BackfillAgeRatings(
 	switch prov {
 	case "", "all":
 		targets = []target{
-			{provider: "screenscraper", endpoint: "jeuInfos.php"},
+			{provider: "screenscraper", endpoint: "jeuInfos"},
 			{provider: "igdb", endpoint: "games"},
 		}
 	case "screenscraper":
-		targets = []target{{provider: "screenscraper", endpoint: "jeuInfos.php"}}
+		targets = []target{{provider: "screenscraper", endpoint: "jeuInfos"}}
 	case "igdb":
 		targets = []target{{provider: "igdb", endpoint: "games"}}
 	default:

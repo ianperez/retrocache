@@ -329,7 +329,7 @@ func TestBackfillAgeRatingsOffline(t *testing.T) {
 	if err := store.PutRawResponse(ctx, &storage.RawResponse{
 		CacheKey:       "ss-key-1",
 		Provider:       "screenscraper",
-		Endpoint:       "jeuInfos.php",
+		Endpoint:       "jeuInfos",
 		OutputFormat:   "json",
 		StatusCode:     200,
 		ContentType:    "application/json",

@@ -1,0 +1,1232 @@
+openapi: 3.0.3
+info:
+  title: RetroCache Unified REST API
+  version: "1.0.0"
+  description: >
+    First-party `/v1/*` REST API for RetroCache — a self-hosted retro game metadata caching proxy,
+    canonical index, and deduplicated SHA-256 media store (`MediaCAS`).
+    Excludes legacy ScreenScraper API v2 proxy routes (`/api2/*` and `/medias/*`).
+servers:
+  - url: http://localhost:8080
+    description: Default local RetroCache instance
+tags:
+  - name: System
+    description: Health, diagnostics, canonical systems, and public MITM CA certificate
+  - name: Games
+    description: Canonical game catalog browsing, lookup, batch lookup, FTS5 search, and media streaming
+  - name: Admin
+    description: Authenticated maintenance and background pre-warming controls
+
+paths:
+  /v1/health:
+    get:
+      tags: [System]
+      operationId: getHealth
+      summary: Probe database health
+      responses:
+        "200":
+          description: Service and SQLite database are healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          description: Database probe failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /v1/stats:
+    get:
+      tags: [System]
+      operationId: getStats
+      summary: Storage, quota, provider, pre-warm, and MITM diagnostics
+      responses:
+        "200":
+          description: Current server statistics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatsResponse"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/systems:
+    get:
+      tags: [System]
+      operationId: listSystems
+      summary: List all registered canonical systems with cached game counts
+      parameters:
+        - $ref: "#/components/parameters/IfNoneMatch"
+      responses:
+        "200":
+          description: Canonical system catalog
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControl"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SystemsResponse"
+        "304":
+          description: Not Modified
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/ca.crt:
+    get:
+      tags: [System]
+      operationId: getMITMCACertificate
+      summary: Download the public MITM Root CA certificate (PEM)
+      responses:
+        "200":
+          description: Public PEM-encoded Root CA certificate
+          content:
+            application/x-pem-file:
+              schema:
+                type: string
+                format: binary
+        "404":
+          description: MITM proxy is disabled or CA is not initialized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+  /v1/games:
+    get:
+      tags: [Games]
+      operationId: listGames
+      summary: Browse canonical games sorted alphabetically (ignoring leading "The ")
+      parameters:
+        - $ref: "#/components/parameters/SystemFilter"
+        - $ref: "#/components/parameters/ReleaseTypeFilter"
+        - $ref: "#/components/parameters/HideUnofficialFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Paginated list of canonical games
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaginatedGamesResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/games/jump:
+    get:
+      tags: [Games]
+      operationId: jumpGamesByLetter
+      summary: Resolve the alphabetical offset for a letter jump ('#' or A-Z)
+      parameters:
+        - name: letter
+          in: query
+          required: true
+          description: "'#' (percent-encoded as %23) or a single ASCII letter A-Z (case-insensitive)."
+          schema:
+            type: string
+        - $ref: "#/components/parameters/SystemFilter"
+        - $ref: "#/components/parameters/ReleaseTypeFilter"
+        - $ref: "#/components/parameters/HideUnofficialFilter"
+      responses:
+        "200":
+          description: Alphabetical offset and matching total count
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameJumpResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/games/search:
+    get:
+      tags: [Games]
+      operationId: searchGames
+      summary: Weighted FTS5 full-text search across canonical titles, alternate titles, and descriptions
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Non-empty search query string.
+          schema:
+            type: string
+        - $ref: "#/components/parameters/SystemFilter"
+        - $ref: "#/components/parameters/ReleaseTypeFilter"
+        - $ref: "#/components/parameters/HideUnofficialFilter"
+        - name: include_media
+          in: query
+          required: false
+          description: When true, embeds cached media summaries in each item.
+          schema:
+            type: boolean
+            default: false
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Offset"
+      responses:
+        "200":
+          description: Paginated search results
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/PaginatedGamesResponse"
+                  - $ref: "#/components/schemas/PaginatedGameDetailsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/games/lookup:
+    get:
+      tags: [Games]
+      operationId: lookupGame
+      summary: Look up a single game by provider ID, ROM hash, or filename with optional live upstream fetch
+      parameters:
+        - name: system
+          in: query
+          required: false
+          description: System slug or alias (e.g. snes, Super Nintendo, 4).
+          schema:
+            type: string
+        - name: sha1
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: md5
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: crc32
+          in: query
+          required: false
+          description: ROM CRC32 hex digest (alias `crc` also accepted).
+          schema:
+            type: string
+        - name: filename
+          in: query
+          required: false
+          description: ROM filename (alias `romnom` also accepted).
+          schema:
+            type: string
+        - name: allow_filename_fallback
+          in: query
+          required: false
+          description: Allow unique non-generic filename matching when a supplied hash misses cache.
+          schema:
+            type: boolean
+            default: false
+        - name: size
+          in: query
+          required: false
+          description: ROM file size in bytes (alias `romtaille` also accepted).
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: screenscraper_id
+          in: query
+          required: false
+          description: Exact ScreenScraper game ID (alias `jeuid` also accepted).
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: igdb_id
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: steamgriddb_id
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: fetch
+          in: query
+          required: false
+          description: Query upstream providers on local cache miss.
+          schema:
+            type: boolean
+            default: false
+        - name: refresh
+          in: query
+          required: false
+          description: Force upstream refresh (must be paired with fetch=true; subject to refresh_cooldown).
+          schema:
+            type: boolean
+            default: false
+        - name: providers
+          in: query
+          required: false
+          description: Comma-separated provider order override (e.g. hasheous,igdb).
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IfNoneMatch"
+      responses:
+        "200":
+          description: Matched canonical game and cached media summaries
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControl"
+            X-RetroCache:
+              $ref: "#/components/headers/XRetroCache"
+            X-RetroCache-Match:
+              description: Precedence step that matched the game
+              schema:
+                type: string
+                enum: [screenscraper_id, igdb_id, steamgriddb_id, sha1, md5, crc32, filename]
+            X-RetroCache-Quota-Used:
+              $ref: "#/components/headers/XRetroCacheQuotaUsed"
+            X-RetroCache-Quota-Max:
+              $ref: "#/components/headers/XRetroCacheQuotaMax"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameDetailResponse"
+        "304":
+          description: Not Modified
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: Game not found in cache (or upstream)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "502":
+          description: Upstream provider error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "503":
+          description: Upstream daily quota circuit breaker is open
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RetroCache-Error:
+              schema:
+                type: string
+                enum: [quota_exceeded]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+  /v1/games/lookup/batch:
+    post:
+      tags: [Games]
+      operationId: lookupGamesBatch
+      summary: Batch lookup up to 200 ROMs in a single read-only SQLite transaction
+      description: >
+        Always returns HTTP 200 OK for valid batch envelopes, reporting per-item `status`
+        (`hit`, `miss`, or `error`, including per-item `quota_exceeded` errors).
+        When `fetch: true`, at most 10 cache misses are fetched inline from upstream providers.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BatchLookupRequest"
+      responses:
+        "200":
+          description: Per-item batch lookup results in input order
+          headers:
+            X-RetroCache-Quota-Used:
+              $ref: "#/components/headers/XRetroCacheQuotaUsed"
+            X-RetroCache-Quota-Max:
+              $ref: "#/components/headers/XRetroCacheQuotaMax"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchLookupResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/games/{id}:
+    get:
+      tags: [Games]
+      operationId: getGameById
+      summary: Fetch a canonical game record and its cached media summaries by ID
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+        - $ref: "#/components/parameters/IfNoneMatch"
+      responses:
+        "200":
+          description: Canonical game detail
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControl"
+            X-RetroCache:
+              $ref: "#/components/headers/XRetroCache"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GameDetailResponse"
+        "304":
+          description: Not Modified
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: Game not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/games/{id}/media/{type}:
+    get:
+      tags: [Games]
+      operationId: getGameMedia
+      summary: Stream a cached or on-demand media asset for a game (supports ETag, 304, and HTTP Range)
+      parameters:
+        - $ref: "#/components/parameters/GameId"
+        - name: type
+          in: path
+          required: true
+          description: ScreenScraper media slug (e.g. box-2D, ss, wheel, video) or ES-DE/SteamGridDB alias (e.g. covers, screenshots, marquees, heroes).
+          schema:
+            type: string
+        - name: region
+          in: query
+          required: false
+          description: Preferred region code (e.g. us, eu, jp).
+          schema:
+            type: string
+        - name: fetch
+          in: query
+          required: false
+          description: Defaults dynamically to true when an enabled provider can serve this media type; pass false for strictly cache-only reads.
+          schema:
+            type: boolean
+        - name: refresh
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+        - $ref: "#/components/parameters/IfNoneMatch"
+        - name: Range
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Full media asset stream
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            X-RetroCache:
+              $ref: "#/components/headers/XRetroCache"
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "206":
+          description: Partial media asset stream (HTTP Range response)
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: Not Modified
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: Game or media asset not found
+        "503":
+          description: Upstream quota circuit breaker open
+
+  /v1/admin/status:
+    get:
+      tags: [Admin]
+      operationId: getAdminStatus
+      summary: Authenticated alias of GET /v1/stats
+      security:
+        - ApiKeyHeader: []
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Current server statistics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatsResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AdminDisabled"
+
+  /v1/admin/sweep:
+    post:
+      tags: [Admin]
+      operationId: triggerAdminSweep
+      summary: Purge expired cache rows and run LRU media blob eviction
+      security:
+        - ApiKeyHeader: []
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Sweep summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SweepResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AdminDisabled"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/admin/prewarm:
+    get:
+      tags: [Admin]
+      operationId: getAdminPrewarmStatus
+      summary: Inspect current or most recent background trickle pre-warm job status
+      security:
+        - ApiKeyHeader: []
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Current trickle pre-warm status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrickleStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AdminDisabled"
+        "503":
+          description: Trickle pre-warm manager is not initialized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+    post:
+      tags: [Admin]
+      operationId: startAdminPrewarm
+      summary: Start a PriorityLow background trickle pre-warm job
+      security:
+        - ApiKeyHeader: []
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrickleRequest"
+      responses:
+        "202":
+          description: Trickle job accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrickleStatus"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AdminDisabled"
+        "409":
+          description: Another trickle pre-warm job is already running
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "503":
+          description: Trickle pre-warm manager is not initialized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+    delete:
+      tags: [Admin]
+      operationId: cancelAdminPrewarm
+      summary: Cancel an active background trickle pre-warm job
+      security:
+        - ApiKeyHeader: []
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Cancellation result and updated status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PrewarmCancelResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/AdminDisabled"
+        "503":
+          description: Trickle pre-warm manager is not initialized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+components:
+  securitySchemes:
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    BearerAuth:
+      type: http
+      scheme: bearer
+
+  headers:
+    ETag:
+      description: Strong entity tag for conditional GET requests
+      schema:
+        type: string
+    CacheControl:
+      description: HTTP caching directive
+      schema:
+        type: string
+    XRetroCache:
+      description: Cache disposition
+      schema:
+        type: string
+        enum: [HIT, HIT-ALIAS, SYNTHETIC, NEGATIVE-HIT, MISS, BYPASS]
+    XRetroCacheQuotaUsed:
+      description: ScreenScraper upstream requests consumed today
+      schema:
+        type: integer
+    XRetroCacheQuotaMax:
+      description: ScreenScraper daily upstream request limit
+      schema:
+        type: integer
+
+  parameters:
+    GameId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      schema:
+        type: string
+    SystemFilter:
+      name: system
+      in: query
+      required: false
+      description: Optional system slug or alias filter.
+      schema:
+        type: string
+    ReleaseTypeFilter:
+      name: release_type
+      in: query
+      required: false
+      description: Exact canonical release type filter (takes precedence over hide_unofficial).
+      schema:
+        type: string
+        enum: [official, rom_hack, homebrew, unlicensed, prototype, demo, bios]
+    HideUnofficialFilter:
+      name: hide_unofficial
+      in: query
+      required: false
+      description: Exclude unofficial release types while keeping official and unclassified entries.
+      schema:
+        type: boolean
+        default: false
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 25
+    Offset:
+      name: offset
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+
+  responses:
+    BadRequest:
+      description: Invalid request parameters or JSON body
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Unauthorized:
+      description: Missing or invalid admin API key
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    AdminDisabled:
+      description: Admin endpoints are disabled because server.api_key is empty
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    InternalError:
+      description: Internal storage or server error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+
+  schemas:
+    APIErrorBody:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        retry_after_seconds:
+          type: integer
+          format: int64
+
+    ErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          $ref: "#/components/schemas/APIErrorBody"
+
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status, database, timestamp]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        database:
+          type: string
+          enum: [ok, error]
+        timestamp:
+          type: integer
+          format: int64
+
+    SystemSummary:
+      type: object
+      additionalProperties: false
+      required: [slug, display_name, game_count]
+      properties:
+        slug:
+          type: string
+        display_name:
+          type: string
+        screenscraper_id:
+          type: integer
+        libretro_name:
+          type: string
+        launchbox_platform:
+          type: string
+        igdb_platform_id:
+          type: integer
+        game_count:
+          type: integer
+          format: int64
+
+    SystemsResponse:
+      type: object
+      additionalProperties: false
+      required: [systems]
+      properties:
+        systems:
+          type: array
+          items:
+            $ref: "#/components/schemas/SystemSummary"
+
+    Game:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - system_slug
+        - canonical_title
+        - alt_titles
+        - description
+        - genres
+        - age_ratings
+        - source
+        - updated_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        system_slug:
+          type: string
+        canonical_title:
+          type: string
+        alt_titles:
+          type: array
+          items:
+            type: string
+        description:
+          type: string
+        release_date:
+          type: string
+        developer:
+          type: string
+        publisher:
+          type: string
+        genres:
+          type: array
+          items:
+            type: string
+        players:
+          type: string
+        rating:
+          type: number
+          format: double
+        region:
+          type: string
+        release_type:
+          type: string
+          enum: [official, rom_hack, homebrew, unlicensed, prototype, demo, bios]
+        age_ratings:
+          type: array
+          description: >
+            Deterministically sorted canonical board age rating codes (e.g. ["CERO:B", "ESRB:T", "PEGI:12"]).
+            Always present as an empty array [] when unrated.
+          items:
+            type: string
+            pattern: "^(ESRB|PEGI|CERO|USK|GRAC|CLASS_IND|ACB):[A-Z0-9+]+$"
+        screenscraper_id:
+          type: integer
+          format: int64
+        launchbox_id:
+          type: integer
+          format: int64
+        igdb_id:
+          type: integer
+          format: int64
+        steamgriddb_id:
+          type: integer
+          format: int64
+        source:
+          type: string
+        field_sources:
+          type: object
+          additionalProperties:
+            type: string
+        provider_fetched_at:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        updated_at:
+          type: integer
+          format: int64
+
+    GameMediaSummary:
+      type: object
+      additionalProperties: false
+      required: [media_type, category, content_type, size_bytes, sha256, url]
+      properties:
+        media_type:
+          type: string
+        esde_alias:
+          type: string
+        category:
+          type: string
+        region:
+          type: string
+        content_type:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+        url:
+          type: string
+
+    GameDetailResponse:
+      allOf:
+        - $ref: "#/components/schemas/Game"
+        - type: object
+          required: [media]
+          properties:
+            media:
+              type: array
+              items:
+                $ref: "#/components/schemas/GameMediaSummary"
+
+    PaginatedGamesResponse:
+      type: object
+      additionalProperties: false
+      required: [items, limit, offset, total, has_more]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Game"
+        limit:
+          type: integer
+        offset:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        has_more:
+          type: boolean
+
+    PaginatedGameDetailsResponse:
+      type: object
+      additionalProperties: false
+      required: [items, limit, offset, total, has_more]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/GameDetailResponse"
+        limit:
+          type: integer
+        offset:
+          type: integer
+        total:
+          type: integer
+          format: int64
+        has_more:
+          type: boolean
+
+    GameJumpResponse:
+      type: object
+      additionalProperties: false
+      required: [letter, offset, total]
+      properties:
+        letter:
+          type: string
+        offset:
+          type: integer
+          format: int64
+        total:
+          type: integer
+          format: int64
+
+    BatchLookupItem:
+      type: object
+      additionalProperties: false
+      properties:
+        system:
+          type: string
+        crc32:
+          type: string
+        md5:
+          type: string
+        sha1:
+          type: string
+        filename:
+          type: string
+        size:
+          type: integer
+          format: int64
+        screenscraper_id:
+          type: integer
+          format: int64
+        igdb_id:
+          type: integer
+          format: int64
+        steamgriddb_id:
+          type: integer
+          format: int64
+        allow_filename_fallback:
+          type: boolean
+          default: false
+          description: >
+            When true, falls back to unique non-generic local filename matching if a supplied
+            ROM hash misses cache (omit size or send 0 for compressed disc formats like .chd).
+
+    BatchLookupRequest:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        fetch:
+          type: boolean
+          default: false
+        items:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/BatchLookupItem"
+
+    BatchLookupResult:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [hit, miss, error]
+        cache_status:
+          type: string
+        game:
+          $ref: "#/components/schemas/GameDetailResponse"
+        error:
+          $ref: "#/components/schemas/APIErrorBody"
+
+    BatchLookupResponse:
+      type: object
+      additionalProperties: false
+      required: [results]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/BatchLookupResult"
+
+    StorageStats:
+      type: object
+      additionalProperties: false
+      required:
+        - games_count
+        - rom_hashes_count
+        - raw_responses_count
+        - raw_response_hits_total
+        - media_blobs_count
+        - media_bytes_by_category
+        - games_by_source
+        - rom_hashes_by_source
+        - media_assets_by_source
+      properties:
+        games_count:
+          type: integer
+          format: int64
+        rom_hashes_count:
+          type: integer
+          format: int64
+        raw_responses_count:
+          type: integer
+          format: int64
+        raw_response_hits_total:
+          type: integer
+          format: int64
+        media_blobs_count:
+          type: integer
+          format: int64
+        media_bytes_by_category:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        games_by_source:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        rom_hashes_by_source:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        media_assets_by_source:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+
+    QuotaSnapshot:
+      type: object
+      additionalProperties: false
+      required: [provider, requests_today, max_requests_per_day, max_threads, breaker_open]
+      properties:
+        provider:
+          type: string
+        requests_today:
+          type: integer
+        max_requests_per_day:
+          type: integer
+        max_threads:
+          type: integer
+        breaker_open:
+          type: boolean
+        breaker_reason:
+          type: string
+        breaker_until:
+          type: integer
+          format: int64
+        retry_after_seconds:
+          type: integer
+          format: int64
+
+    ProviderStatus:
+      type: object
+      additionalProperties: false
+      required: [enabled, credentials_configured]
+      properties:
+        enabled:
+          type: boolean
+        credentials_configured:
+          type: boolean
+        quota:
+          $ref: "#/components/schemas/QuotaSnapshot"
+
+    MITMStatus:
+      type: object
+      additionalProperties: false
+      required: [enabled, allow_passthrough]
+      properties:
+        enabled:
+          type: boolean
+        connect_listen_addr:
+          type: string
+        dns_tls_listen_addr:
+          type: string
+        ca_fingerprint_sha256:
+          type: string
+        intercept_domains:
+          type: array
+          items:
+            type: string
+        allow_passthrough:
+          type: boolean
+
+    TrickleRequest:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [missing_db, roms_dir, dat]
+        provider:
+          type: string
+          enum: [screenscraper, hasheous, igdb]
+        path:
+          type: string
+        system:
+          type: string
+        media_types:
+          type: array
+          items:
+            type: string
+        max_hash_bytes:
+          type: integer
+          format: int64
+        daemon:
+          type: boolean
+        limit:
+          type: integer
+
+    TrickleStatus:
+      type: object
+      additionalProperties: false
+      required: [state, total, processed, hits, fetched, media_fetched, skipped, errors]
+      properties:
+        job_id:
+          type: string
+        state:
+          type: string
+          enum: [idle, running, paused_quota, completed, canceled, failed]
+        mode:
+          type: string
+        provider:
+          type: string
+        total:
+          type: integer
+        processed:
+          type: integer
+        hits:
+          type: integer
+        fetched:
+          type: integer
+        media_fetched:
+          type: integer
+        skipped:
+          type: integer
+        errors:
+          type: integer
+        paused_until:
+          type: integer
+          format: int64
+        last_error:
+          type: string
+        started_at:
+          type: integer
+          format: int64
+        finished_at:
+          type: integer
+          format: int64
+
+    StatsResponse:
+      type: object
+      additionalProperties: false
+      required: [storage, quota]
+      properties:
+        version:
+          type: string
+        storage:
+          $ref: "#/components/schemas/StorageStats"
+        quota:
+          $ref: "#/components/schemas/QuotaSnapshot"
+        providers:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/ProviderStatus"
+        prewarm:
+          $ref: "#/components/schemas/TrickleStatus"
+        mitm:
+          $ref: "#/components/schemas/MITMStatus"
+
+    SweepResponse:
+      type: object
+      additionalProperties: false
+      required: [expired_rows_purged, blobs_evicted]
+      properties:
+        expired_rows_purged:
+          type: integer
+          format: int64
+        blobs_evicted:
+          type: integer
+
+    PrewarmCancelResponse:
+      type: object
+      additionalProperties: false
+      required: [canceled, status]
+      properties:
+        canceled:
+          type: boolean
+        status:
+          $ref: "#/components/schemas/TrickleStatus"

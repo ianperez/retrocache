@@ -73,6 +73,7 @@ func main() {
 		newImportCmd(&configPath),
 		newSnapshotCmd(&configPath),
 		newPrewarmCmd(&configPath),
+		newBackfillRatingsCmd(&configPath),
 		newCACmd(&configPath),
 		healthcheckCmd,
 		versionCmd,
@@ -280,6 +281,26 @@ func newPrewarmCmd(configPath *string) *cobra.Command {
 	prewarmCmd.Flags().IntVar(&pwLimit, "limit", 0, "Maximum number of games to process (0 = default)")
 	prewarmCmd.Flags().Int64Var(&pwMaxHash, "max-hash-bytes", prewarm.DefaultMaxHashBytes, "Skip full hashing for ROMs larger than N bytes")
 	return prewarmCmd
+}
+
+func newBackfillRatingsCmd(configPath *string) *cobra.Command {
+	var (
+		brProvider  string
+		brBatchSize int
+	)
+	cmd := &cobra.Command{
+		Use:   "backfill-ratings",
+		Short: "Offline-backfill canonical age_ratings from cached provider_responses (zero API calls)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runBackfillRatings(cmd.Context(), *configPath, prewarm.BackfillRatingsOptions{
+				Provider:  brProvider,
+				BatchSize: brBatchSize,
+			})
+		},
+	}
+	cmd.Flags().StringVar(&brProvider, "provider", "all", "Cached provider to scan: screenscraper, igdb, or all")
+	cmd.Flags().IntVar(&brBatchSize, "batch-size", 500, "Number of cached provider responses processed per batch")
+	return cmd
 }
 
 func newCACmd(configPath *string) *cobra.Command {
@@ -793,6 +814,20 @@ func runPrewarm(ctx context.Context, configPath string, req prewarm.TrickleReque
 		return err
 	}
 	return printJSON(status)
+}
+
+func runBackfillRatings(ctx context.Context, configPath string, opts prewarm.BackfillRatingsOptions) error {
+	_, _, store, _, logger, err := openCLIEnv(ctx, configPath, false)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	stats, err := prewarm.BackfillAgeRatings(ctx, store, opts, logger)
+	if err != nil {
+		return err
+	}
+	return printJSON(stats)
 }
 
 func openCLIEnv(ctx context.Context, configPath string, withCAS bool) (*config.Config, *config.SystemRegistry, *storage.Store, *storage.MediaCAS, *slog.Logger, error) {

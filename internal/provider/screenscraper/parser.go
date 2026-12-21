@@ -147,9 +147,10 @@ type JeuBlock struct {
 	Noms        FlexSlice[RegionText] `json:"noms,omitempty" xml:"noms>nom,omitempty"`
 	Synopsis    FlexSlice[LangText]   `json:"synopsis,omitempty" xml:"synopsis>synopsis,omitempty"`
 	Dates       FlexSlice[RegionText] `json:"dates,omitempty" xml:"dates>date,omitempty"`
-	Genres      FlexSlice[GenreEntry] `json:"genres,omitempty" xml:"genres>genre,omitempty"`
-	Medias      FlexSlice[MediaEntry] `json:"medias,omitempty" xml:"medias>media,omitempty"`
-	Roms        FlexSlice[RomEntry]   `json:"roms,omitempty" xml:"roms>rom,omitempty"`
+	Genres          FlexSlice[GenreEntry]          `json:"genres,omitempty" xml:"genres>genre,omitempty"`
+	Classifications FlexSlice[ClassificationEntry] `json:"classifications,omitempty" xml:"classifications>classification,omitempty"`
+	Medias          FlexSlice[MediaEntry]          `json:"medias,omitempty" xml:"medias>media,omitempty"`
+	Roms            FlexSlice[RomEntry]            `json:"roms,omitempty" xml:"roms>rom,omitempty"`
 }
 
 // NamedID models ScreenScraper {id, text} pairs.
@@ -181,6 +182,45 @@ type GenreEntry struct {
 	Nom    FlexString          `json:"nom,omitempty" xml:",chardata"`
 	Langue FlexString          `json:"langue,omitempty" xml:"langue,attr,omitempty"`
 	Noms   FlexSlice[LangText] `json:"noms,omitempty" xml:"noms>nom,omitempty"`
+}
+
+// ClassificationEntry models a ScreenScraper age classification entry across JSON and XML variants
+// (standard {"type":"ESRB","text":"E"} / <classification type="ESRB">E</classification>, as well as
+// combined "ESRB:E" or {"type":"ESRB","rating":"E"} forms).
+type ClassificationEntry struct {
+	Type      FlexString `json:"type,omitempty" xml:"type,attr,omitempty"`
+	Text      FlexString `json:"text,omitempty" xml:",chardata"`
+	Rating    FlexString `json:"rating,omitempty" xml:"rating,omitempty"`
+	Organisme FlexString `json:"classifications_organisme,omitempty" xml:"classifications_organisme,omitempty"`
+}
+
+// ExtractClassifications normalizes ScreenScraper classification entries into canonical sorted
+// "<BOARD>:<CODE>" age rating identifiers (e.g. "CERO:B", "ESRB:T", "PEGI:12").
+func ExtractClassifications(entries []ClassificationEntry) []string {
+	if len(entries) == 0 {
+		return []string{}
+	}
+	raw := make([]string, 0, len(entries))
+	for _, c := range entries {
+		if org := strings.TrimSpace(string(c.Organisme)); org != "" {
+			if code, ok := storage.NormalizeAgeRatingCode(org); ok {
+				raw = append(raw, code)
+				continue
+			}
+		}
+		board := strings.TrimSpace(string(c.Type))
+		val := cmp.Or(strings.TrimSpace(string(c.Text)), strings.TrimSpace(string(c.Rating)))
+		if board != "" && val != "" {
+			if code, ok := storage.NormalizeAgeRating(board, val); ok {
+				raw = append(raw, code)
+			}
+		} else if val != "" {
+			if code, ok := storage.NormalizeAgeRatingCode(val); ok {
+				raw = append(raw, code)
+			}
+		}
+	}
+	return storage.NormalizeAgeRatings(raw)
 }
 
 // MediaEntry models a ScreenScraper media URL entry.
@@ -375,6 +415,8 @@ func ExtractUpsertInput(
 			}
 		}
 	}
+
+	in.AgeRatings = ExtractClassifications(jeu.Classifications)
 
 	for _, r := range jeu.Roms {
 		in.RomHashes = append(in.RomHashes, storage.RomHash{

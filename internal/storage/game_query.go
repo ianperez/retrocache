@@ -41,6 +41,7 @@ const (
 			alt_titles_json, description, COALESCE(release_date,''),
 			COALESCE(developer,''), COALESCE(publisher,''), genres_json,
 			COALESCE(players,''), rating, COALESCE(region,''), COALESCE(release_type,''),
+			age_ratings_json,
 			screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
 			source_priority, field_sources_json, provider_fetched_at, updated_at`
 
@@ -49,6 +50,7 @@ const (
 			g.alt_titles_json, g.description, COALESCE(g.release_date,''),
 			COALESCE(g.developer,''), COALESCE(g.publisher,''), g.genres_json,
 			COALESCE(g.players,''), g.rating, COALESCE(g.region,''), COALESCE(g.release_type,''),
+			g.age_ratings_json,
 			g.screenscraper_id, g.launchbox_id, g.igdb_id, g.steamgriddb_id,
 			g.source_priority, g.field_sources_json, g.provider_fetched_at, g.updated_at`
 )
@@ -659,22 +661,24 @@ func scanAllGames(rows *sql.Rows) ([]Game, error) {
 
 func scanGameRows(rows *sql.Rows) (*Game, error) {
 	var (
-		g          Game
-		altJSON    string
-		genresJSON string
-		fsJSON     string
-		pfJSON     string
-		rating     sql.NullFloat64
-		ssID       sql.NullInt64
-		lbID       sql.NullInt64
-		igdbID     sql.NullInt64
-		sgdbID     sql.NullInt64
+		g              Game
+		altJSON        string
+		genresJSON     string
+		ageRatingsJSON string
+		fsJSON         string
+		pfJSON         string
+		rating         sql.NullFloat64
+		ssID           sql.NullInt64
+		lbID           sql.NullInt64
+		igdbID         sql.NullInt64
+		sgdbID         sql.NullInt64
 	)
 	if err := rows.Scan(
 		&g.ID, &g.SystemSlug, &g.CanonicalTitle, &g.NormalizedTitle,
 		&altJSON, &g.Description, &g.ReleaseDate,
 		&g.Developer, &g.Publisher, &genresJSON,
 		&g.Players, &rating, &g.Region, &g.ReleaseType,
+		&ageRatingsJSON,
 		&ssID, &lbID, &igdbID, &sgdbID,
 		&g.SourcePriority, &fsJSON, &pfJSON, &g.UpdatedAt,
 	); err != nil {
@@ -687,6 +691,10 @@ func scanGameRows(rows *sql.Rows) (*Game, error) {
 	_ = json.Unmarshal([]byte(genresJSON), &g.Genres)
 	if g.Genres == nil {
 		g.Genres = []string{}
+	}
+	_ = json.Unmarshal([]byte(ageRatingsJSON), &g.AgeRatings)
+	if g.AgeRatings == nil {
+		g.AgeRatings = []string{}
 	}
 	_ = json.Unmarshal([]byte(fsJSON), &g.FieldSources)
 	_ = json.Unmarshal([]byte(pfJSON), &g.ProviderFetchedAt)

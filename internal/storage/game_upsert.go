@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -26,6 +27,7 @@ type Game struct {
 	Rating            *float64          `json:"rating,omitempty"`
 	Region            string            `json:"region,omitempty"`
 	ReleaseType       string            `json:"release_type,omitempty"`
+	AgeRatings        []string          `json:"age_ratings"`
 	ScreenScraperID   *int64            `json:"screenscraper_id,omitempty"`
 	LaunchBoxID       *int64            `json:"launchbox_id,omitempty"`
 	IGDBID            *int64            `json:"igdb_id,omitempty"`
@@ -62,6 +64,7 @@ type UpsertGameInput struct {
 	Rating                 *float64
 	Region                 string
 	ReleaseType            string
+	AgeRatings             []string
 	ScreenScraperID        *int64
 	LaunchBoxID            *int64
 	IGDBID                 *int64
@@ -687,8 +690,10 @@ func syncGameAltTitlesTx(ctx context.Context, tx *sql.Tx, gameID int64, systemSl
 func insertGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle string, now int64) (int64, error) {
 	altTitles := dedupeStrings(in.AltTitles)
 	genres := dedupeStrings(in.Genres)
+	ageRatings := NormalizeAgeRatings(in.AgeRatings)
 	altJSON, _ := json.Marshal(altTitles)
 	genresJSON, _ := json.Marshal(genres)
+	ageRatingsJSON, _ := json.Marshal(ageRatings)
 	altText := strings.Join(altTitles, "\n")
 
 	fieldSources := map[string]string{}
@@ -724,6 +729,11 @@ func insertGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle
 	}
 	if len(genres) > 0 {
 		fieldSources["genres"] = fieldSrc("genres")
+	}
+	if len(ageRatings) > 0 {
+		fieldSources["age_ratings"] = fieldSrc("age_ratings")
+	} else {
+		delete(fieldSources, "age_ratings")
 	}
 	if in.Rating != nil {
 		fieldSources["rating"] = fieldSrc("rating")
@@ -761,13 +771,15 @@ func insertGameTx(ctx context.Context, tx *sql.Tx, in UpsertGameInput, normTitle
 		INSERT INTO games (
 			system_slug, canonical_title, sort_title, normalized_title, alt_titles_json, alt_titles_text,
 			description, release_date, developer, publisher, genres_json, players, rating, region, release_type,
+			age_ratings_json,
 			screenscraper_id, launchbox_id, igdb_id, steamgriddb_id,
 			source_priority, field_sources_json, provider_fetched_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		in.SystemSlug, in.CanonicalTitle, ComputeSortTitle(in.CanonicalTitle), normTitle, string(altJSON), altText,
 		in.Description, nullStr(in.ReleaseDate), nullStr(in.Developer), nullStr(in.Publisher),
 		string(genresJSON), nullStr(in.Players), in.Rating, nullStr(in.Region), inRT,
+		string(ageRatingsJSON),
 		in.ScreenScraperID, in.LaunchBoxID, in.IGDBID, in.SteamGridDBID,
 		in.Source, string(fsJSON), string(pfJSON), now,
 	)
@@ -882,6 +894,14 @@ func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertG
 		cur.Genres = dedupeStrings(in.Genres)
 		cur.FieldSources["genres"] = inFieldSource("genres")
 	}
+	inAgeRatings := NormalizeAgeRatings(in.AgeRatings)
+	if len(inAgeRatings) > 0 && (len(cur.AgeRatings) == 0 || SourceRank(inFieldSource("age_ratings")) >= SourceRank(cur.FieldSources["age_ratings"])) {
+		// Preserve existing open-source attribution if a higher-priority source supplies identical codes.
+		if !slices.Equal(cur.AgeRatings, inAgeRatings) {
+			cur.AgeRatings = inAgeRatings
+			cur.FieldSources["age_ratings"] = inFieldSource("age_ratings")
+		}
+	}
 	if in.Rating != nil && (cur.Rating == nil || SourceRank(inFieldSource("rating")) >= SourceRank(cur.FieldSources["rating"])) {
 		cur.Rating = in.Rating
 		cur.FieldSources["rating"] = inFieldSource("rating")
@@ -966,6 +986,8 @@ func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertG
 	altJSON, _ := json.Marshal(cur.AltTitles)
 	altText := strings.Join(cur.AltTitles, "\n")
 	genresJSON, _ := json.Marshal(cur.Genres)
+	curAgeRatings := NormalizeAgeRatings(cur.AgeRatings)
+	ageRatingsJSON, _ := json.Marshal(curAgeRatings)
 	fsJSON, _ := json.Marshal(cur.FieldSources)
 	pfJSON, _ := json.Marshal(cur.ProviderFetchedAt)
 
@@ -973,14 +995,14 @@ func mergeAndUpdateGameTx(ctx context.Context, tx *sql.Tx, cur *Game, in UpsertG
 		UPDATE games SET
 			canonical_title = ?, sort_title = ?, normalized_title = ?, alt_titles_json = ?, alt_titles_text = ?,
 			description = ?, release_date = ?, developer = ?, publisher = ?, genres_json = ?,
-			players = ?, rating = ?, region = ?, release_type = ?,
+			players = ?, rating = ?, region = ?, release_type = ?, age_ratings_json = ?,
 			screenscraper_id = ?, launchbox_id = ?, igdb_id = ?, steamgriddb_id = ?,
 			source_priority = ?, field_sources_json = ?, provider_fetched_at = ?, updated_at = ?
 		WHERE id = ?
 	`,
 		cur.CanonicalTitle, ComputeSortTitle(cur.CanonicalTitle), cur.NormalizedTitle, string(altJSON), altText,
 		cur.Description, nullStr(cur.ReleaseDate), nullStr(cur.Developer), nullStr(cur.Publisher),
-		string(genresJSON), nullStr(cur.Players), cur.Rating, nullStr(cur.Region), cur.ReleaseType,
+		string(genresJSON), nullStr(cur.Players), cur.Rating, nullStr(cur.Region), cur.ReleaseType, string(ageRatingsJSON),
 		cur.ScreenScraperID, cur.LaunchBoxID, cur.IGDBID, cur.SteamGridDBID,
 		cur.SourcePriority, string(fsJSON), string(pfJSON), now, cur.ID,
 	)

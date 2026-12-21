@@ -13,7 +13,7 @@ import (
 	"github.com/ianperez/retrocache/internal/storage"
 )
 
-const gameFields = "id,name,alternative_names.name,summary,first_release_date,genres.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,total_rating,rating,platforms,cover.image_id,screenshots.image_id,artworks.image_id,game_modes.name,multiplayer_modes.offlinemax,multiplayer_modes.onlinemax,game_type.type"
+const gameFields = "id,name,alternative_names.name,summary,first_release_date,genres.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,total_rating,rating,platforms,cover.image_id,screenshots.image_id,artworks.image_id,game_modes.name,multiplayer_modes.offlinemax,multiplayer_modes.onlinemax,game_type.type,age_ratings.organization.name,age_ratings.rating_category.rating"
 
 var validImageIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
@@ -35,6 +35,78 @@ type GameRecord struct {
 	GameModes        []NamedRef        `json:"game_modes"`
 	MultiplayerModes []MultiplayerMode `json:"multiplayer_modes"`
 	GameType         *GameTypeRef      `json:"game_type,omitempty"`
+	AgeRatings       []AgeRatingEntry  `json:"age_ratings,omitempty"`
+}
+
+// AgeRatingEntry models an IGDB v4 age_ratings entry, supporting both the current relational
+// fields (organization + rating_category, expanded or bare IDs) and legacy enum fields (category + rating).
+type AgeRatingEntry struct {
+	Organization   *AgeRatingOrgRef `json:"organization,omitempty"`
+	RatingCategory *AgeRatingCatRef `json:"rating_category,omitempty"`
+	Category       int              `json:"category,omitempty"`
+	Rating         int              `json:"rating,omitempty"`
+}
+
+// AgeRatingOrgRef decodes IGDB v4 age_ratings.organization as either an expanded object
+// ({"id": 1, "name": "ESRB"}) or a bare integer reference ID.
+type AgeRatingOrgRef struct {
+	ID   int    `json:"id,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
+// UnmarshalJSON accepts either an expanded IGDB age_rating_organizations object or a bare integer ID.
+func (o *AgeRatingOrgRef) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '{' {
+		type alias AgeRatingOrgRef
+		var dec alias
+		if err := json.Unmarshal(trimmed, &dec); err != nil {
+			return err
+		}
+		*o = AgeRatingOrgRef(dec)
+		return nil
+	}
+	var id int
+	if err := json.Unmarshal(trimmed, &id); err != nil {
+		return err
+	}
+	o.ID = id
+	o.Name = ""
+	return nil
+}
+
+// AgeRatingCatRef decodes IGDB v4 age_ratings.rating_category as either an expanded object
+// ({"id": 8, "rating": "E"}) or a bare integer reference ID.
+type AgeRatingCatRef struct {
+	ID     int    `json:"id,omitempty"`
+	Rating string `json:"rating,omitempty"`
+}
+
+// UnmarshalJSON accepts either an expanded IGDB age_rating_categories object or a bare integer ID.
+func (c *AgeRatingCatRef) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '{' {
+		type alias AgeRatingCatRef
+		var dec alias
+		if err := json.Unmarshal(trimmed, &dec); err != nil {
+			return err
+		}
+		*c = AgeRatingCatRef(dec)
+		return nil
+	}
+	var id int
+	if err := json.Unmarshal(trimmed, &id); err != nil {
+		return err
+	}
+	c.ID = id
+	c.Rating = ""
+	return nil
 }
 
 // GameTypeRef decodes IGDB v4 game_type whether returned as an expanded object
@@ -200,6 +272,7 @@ func ExtractUpsertInput(rec *GameRecord, systemSlug string, reqQuery storage.Loo
 	if rec.GameType != nil {
 		in.ReleaseType = mapIGDBGameType(rec.GameType.Type)
 	}
+	in.AgeRatings = ExtractAgeRatings(rec.AgeRatings)
 
 	// Attach any queried ROM hashes so this game is immediately discoverable by hash.
 	if reqQuery.CRC32 != "" || reqQuery.MD5 != "" || reqQuery.SHA1 != "" {
@@ -225,6 +298,164 @@ func mapIGDBGameType(gameTypeName string) string {
 	default:
 		return ""
 	}
+}
+
+// ExtractAgeRatings normalizes IGDB v4 age_ratings entries (supporting expanded organization/rating_category
+// objects, bare relational IDs, and legacy category/rating enums) into canonical sorted "<BOARD>:<CODE>" codes.
+func ExtractAgeRatings(entries []AgeRatingEntry) []string {
+	if len(entries) == 0 {
+		return []string{}
+	}
+	raw := make([]string, 0, len(entries))
+	for _, e := range entries {
+		// 1. Prefer expanded organization.name + rating_category.rating when both are populated.
+		orgName := ""
+		orgID := e.Category
+		if e.Organization != nil {
+			orgName = strings.TrimSpace(e.Organization.Name)
+			if e.Organization.ID > 0 {
+				orgID = e.Organization.ID
+			}
+		}
+		if orgName == "" && orgID > 0 {
+			orgName = igdbOrgIDToBoard(orgID)
+		}
+
+		ratingStr := ""
+		ratingID := e.Rating
+		if e.RatingCategory != nil {
+			ratingStr = strings.TrimSpace(e.RatingCategory.Rating)
+			if e.RatingCategory.ID > 0 {
+				ratingID = e.RatingCategory.ID
+			}
+		}
+
+		if orgName != "" && ratingStr != "" {
+			if code, ok := storage.NormalizeAgeRating(orgName, ratingStr); ok {
+				raw = append(raw, code)
+				continue
+			}
+		}
+		if ratingID > 0 {
+			if code, ok := igdbRatingIDToCanonical(orgName, ratingID); ok {
+				raw = append(raw, code)
+			}
+		}
+	}
+	return storage.NormalizeAgeRatings(raw)
+}
+
+func igdbOrgIDToBoard(id int) string {
+	switch id {
+	case 1:
+		return "ESRB"
+	case 2:
+		return "PEGI"
+	case 3:
+		return "CERO"
+	case 4:
+		return "USK"
+	case 5:
+		return "GRAC"
+	case 6:
+		return "CLASS_IND"
+	case 7:
+		return "ACB"
+	default:
+		return ""
+	}
+}
+
+// igdbRatingIDToCanonical maps IGDB age_rating_categories / legacy rating enum IDs (1..39)
+// to canonical "<BOARD>:<CODE>" identifiers.
+func igdbRatingIDToCanonical(boardHint string, id int) (string, bool) {
+	var board, val string
+	switch id {
+	case 1:
+		board, val = "PEGI", "3"
+	case 2:
+		board, val = "PEGI", "7"
+	case 3:
+		board, val = "PEGI", "12"
+	case 4:
+		board, val = "PEGI", "16"
+	case 5:
+		board, val = "PEGI", "18"
+	case 6:
+		board, val = "ESRB", "RP"
+	case 7:
+		board, val = "ESRB", "EC"
+	case 8:
+		board, val = "ESRB", "E"
+	case 9:
+		board, val = "ESRB", "E10+"
+	case 10:
+		board, val = "ESRB", "T"
+	case 11:
+		board, val = "ESRB", "M"
+	case 12:
+		board, val = "ESRB", "AO"
+	case 13:
+		board, val = "CERO", "A"
+	case 14:
+		board, val = "CERO", "B"
+	case 15:
+		board, val = "CERO", "C"
+	case 16:
+		board, val = "CERO", "D"
+	case 17:
+		board, val = "CERO", "Z"
+	case 18:
+		board, val = "USK", "0"
+	case 19:
+		board, val = "USK", "6"
+	case 20:
+		board, val = "USK", "12"
+	case 21:
+		board, val = "USK", "16"
+	case 22:
+		board, val = "USK", "18"
+	case 23:
+		board, val = "GRAC", "ALL"
+	case 24:
+		board, val = "GRAC", "12"
+	case 25:
+		board, val = "GRAC", "15"
+	case 26:
+		board, val = "GRAC", "18"
+	case 27:
+		board, val = "GRAC", "TESTING"
+	case 28:
+		board, val = "CLASS_IND", "L"
+	case 29:
+		board, val = "CLASS_IND", "10"
+	case 30:
+		board, val = "CLASS_IND", "12"
+	case 31:
+		board, val = "CLASS_IND", "14"
+	case 32:
+		board, val = "CLASS_IND", "16"
+	case 33:
+		board, val = "CLASS_IND", "18"
+	case 34:
+		board, val = "ACB", "G"
+	case 35:
+		board, val = "ACB", "PG"
+	case 36:
+		board, val = "ACB", "M"
+	case 37:
+		board, val = "ACB", "MA15+"
+	case 38:
+		board, val = "ACB", "R18+"
+	case 39:
+		board, val = "ACB", "RC"
+	default:
+		return "", false
+	}
+	if boardHint != "" && !strings.EqualFold(boardHint, board) {
+		return "", false
+	}
+	return storage.NormalizeAgeRating(board, val)
 }
 
 func clampRating(v float64) float64 {

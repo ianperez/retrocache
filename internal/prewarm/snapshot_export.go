@@ -373,6 +373,7 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 			id, canonical_title, alt_titles_json, alt_titles_text, description,
 			COALESCE(release_date,''), COALESCE(developer,''), COALESCE(publisher,''),
 			genres_json, COALESCE(players,''), rating, COALESCE(region,''), COALESCE(release_type,''),
+			age_ratings_json,
 			screenscraper_id, igdb_id, steamgriddb_id,
 			source_priority, field_sources_json, provider_fetched_at
 		FROM games
@@ -382,25 +383,26 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 	}
 
 	type gameRow struct {
-		id          int64
-		title       string
-		altJSON     string
-		altText     string
-		desc        string
-		relDate     string
-		dev         string
-		pub         string
-		genresJSON  string
-		players     string
-		rating      sql.NullFloat64
-		region      string
-		releaseType string
-		ssID        sql.NullInt64
-		igdbID      sql.NullInt64
-		sgdbID      sql.NullInt64
-		srcPrio     string
-		fsJSON      string
-		pfJSON      string
+		id             int64
+		title          string
+		altJSON        string
+		altText        string
+		desc           string
+		relDate        string
+		dev            string
+		pub            string
+		genresJSON     string
+		players        string
+		rating         sql.NullFloat64
+		region         string
+		releaseType    string
+		ageRatingsJSON string
+		ssID           sql.NullInt64
+		igdbID         sql.NullInt64
+		sgdbID         sql.NullInt64
+		srcPrio        string
+		fsJSON         string
+		pfJSON         string
 	}
 	var affected []gameRow
 	for rows.Next() {
@@ -409,6 +411,7 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 			&r.id, &r.title, &r.altJSON, &r.altText, &r.desc,
 			&r.relDate, &r.dev, &r.pub,
 			&r.genresJSON, &r.players, &r.rating, &r.region, &r.releaseType,
+			&r.ageRatingsJSON,
 			&r.ssID, &r.igdbID, &r.sgdbID,
 			&r.srcPrio, &r.fsJSON, &r.pfJSON,
 		); err != nil {
@@ -466,6 +469,10 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 		if storage.IsRestrictedProvider(fs["genres"]) {
 			r.genresJSON = "[]"
 			delete(fs, "genres")
+		}
+		if storage.IsRestrictedProvider(fs["age_ratings"]) || (fs["age_ratings"] == "" && storage.IsRestrictedProvider(r.srcPrio)) {
+			r.ageRatingsJSON = "[]"
+			delete(fs, "age_ratings")
 		}
 		if storage.IsRestrictedProvider(fs["rating"]) {
 			r.rating = sql.NullFloat64{}
@@ -535,13 +542,13 @@ func scrubRestrictedFieldsFromGames(ctx context.Context, db *sql.DB) error {
 			UPDATE games SET
 				canonical_title = ?, sort_title = ?, normalized_title = ?, alt_titles_json = ?, alt_titles_text = ?,
 				description = ?, release_date = ?, developer = ?, publisher = ?,
-				genres_json = ?, players = ?, rating = ?, region = ?, release_type = ?,
+				genres_json = ?, players = ?, rating = ?, region = ?, release_type = ?, age_ratings_json = ?,
 				screenscraper_id = ?, igdb_id = ?, steamgriddb_id = ?,
 				source_priority = ?, field_sources_json = ?, provider_fetched_at = ?
 			WHERE id = ?
 		`, r.title, storage.ComputeSortTitle(r.title), storage.NormalizeTitle(r.title), r.altJSON, r.altText,
 			r.desc, nullEmpty(r.relDate), nullEmpty(r.dev), nullEmpty(r.pub),
-			r.genresJSON, nullEmpty(r.players), r.rating, nullEmpty(r.region), r.releaseType,
+			r.genresJSON, nullEmpty(r.players), r.rating, nullEmpty(r.region), r.releaseType, r.ageRatingsJSON,
 			r.ssID, r.igdbID, r.sgdbID,
 			r.srcPrio, string(newFS), string(newPF), r.id); err != nil {
 			return err

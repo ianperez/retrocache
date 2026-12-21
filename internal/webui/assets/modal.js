@@ -64,6 +64,7 @@ function renderGameModal(g) {
     ["Canonical ID", String(g.id)],
     ["System", systemDisplay],
     ["Release Type", formatReleaseType(g.release_type)],
+    ["Age Ratings", Array.isArray(g.age_ratings) && g.age_ratings.length ? g.age_ratings.join(", ") : "—"],
     ["Primary Source", formatSourceLabel(g.source)],
     ["Publisher", g.publisher || "—"],
     ["Players", g.players || "—"],

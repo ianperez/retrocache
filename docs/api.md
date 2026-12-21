@@ -2,7 +2,7 @@
 
 RetroCache exposes three HTTP surfaces on `server.listen_addr` (default `:8080`):
 1. The **Embedded Web Dashboard (`/` & `/assets/*`)** for browsing cached games, monitoring quota/providers, and optional Admin controls (disable via `server.ui_enabled: false`).
-2. The **Unified REST API (`/v1/*`)** for modern frontends (such as RetroShelf), scripts, and batch tools.
+2. The **Unified REST API (`/v1/*`)** for modern frontends (such as RetroShelf), scripts, and batch tools — also published as an OpenAPI 3.1 contract in [`docs/openapi.yaml`](openapi.yaml).
 3. The **ScreenScraper API v2 Reverse Proxy (`/api2/*` & `/medias/*`)** for ScreenScraper-compatible clients.
 
 - [Conventions, Headers & Auth](#conventions-headers--auth)
@@ -158,6 +158,7 @@ curl -s "http://localhost:8080/v1/games/lookup?system=snes&crc32=B19ED489&fetch=
   "canonical_title": "Super Mario World",
   "release_date": "1990-11-21",
   "release_type": "official",
+  "age_ratings": ["CERO:A", "ESRB:E", "PEGI:3"],
   "developer": "Nintendo",
   "publisher": "Nintendo",
   "genres": ["Platform", "Adventure"],
@@ -186,6 +187,7 @@ curl -s "http://localhost:8080/v1/games/lookup?system=snes&crc32=B19ED489&fetch=
 Executes up to **200 items** in a single read-only SQLite transaction (`1 MiB` max request body). Does not accept `providers` or `refresh`.
 
 - Setting `"fetch": true` performs inline upstream fetches for at most **10 cache misses** per batch request.
+- Each item supports optional `"allow_filename_fallback": true` to fall back to unique non-generic local filename matching when a supplied hash misses cache (useful for compressed disc images like `.chd` when `size` is omitted/0).
 - Always returns HTTP `200 OK` with per-item `status: "hit" | "miss" | "error"`.
 
 ```bash

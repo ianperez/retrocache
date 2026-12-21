@@ -48,6 +48,7 @@ type launchBoxGameXML struct {
 	CommunityRating string                      `xml:"CommunityRating"`
 	Region          string                      `xml:"Region"`
 	ReleaseType     string                      `xml:"ReleaseType"`
+	ESRB            string                      `xml:"ESRB"`
 	NestedAltNames  []launchBoxAltNameNestedXML `xml:"GameAlternateName"`
 }
 
@@ -207,6 +208,10 @@ func streamLaunchBoxXML(
 			}
 
 			relType, _ := storage.NormalizeReleaseType(g.ReleaseType)
+			var ageRatings []string
+			if code, ok := storage.NormalizeAgeRating("ESRB", g.ESRB); ok {
+				ageRatings = []string{code}
+			}
 
 			if err := batcher.Add(ctx, storage.UpsertGameInput{
 				SystemSlug:     slug,
@@ -221,6 +226,7 @@ func streamLaunchBoxXML(
 				Rating:         rating,
 				Region:         strings.ToLower(strings.TrimSpace(g.Region)),
 				ReleaseType:    relType,
+				AgeRatings:     ageRatings,
 				LaunchBoxID:    lbID,
 				Source:         "launchbox",
 				FetchedAt:      now,

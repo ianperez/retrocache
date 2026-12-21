@@ -275,8 +275,10 @@ func mergeSnapshotGames(
 	hashesByGame map[int64][]storage.RomHash,
 	res *SnapshotImportResult,
 ) (map[int64]int64, error) {
-	// Check whether the snapshot DB includes the migration-005 release_type column for pre-005 compatibility.
+	// Check whether the snapshot DB includes migration-005 release_type and migration-009
+	// age_ratings_json columns for backwards compatibility with older snapshots.
 	hasReleaseTypeCol := false
+	hasAgeRatingsCol := false
 	if colRows, cerr := srcDB.QueryContext(ctx, `PRAGMA table_info(games)`); cerr == nil {
 		for colRows.Next() {
 			var (
@@ -284,8 +286,13 @@ func mergeSnapshotGames(
 				colName, colType string
 				dflt             sql.NullString
 			)
-			if scanErr := colRows.Scan(&cid, &colName, &colType, &notNull, &dflt, &pk); scanErr == nil && strings.EqualFold(colName, "release_type") {
-				hasReleaseTypeCol = true
+			if scanErr := colRows.Scan(&cid, &colName, &colType, &notNull, &dflt, &pk); scanErr == nil {
+				switch strings.ToLower(colName) {
+				case "release_type":
+					hasReleaseTypeCol = true
+				case "age_ratings_json":
+					hasAgeRatingsCol = true
+				}
 			}
 		}
 		if err := colRows.Err(); err != nil {
@@ -299,11 +306,16 @@ func mergeSnapshotGames(
 	if hasReleaseTypeCol {
 		releaseTypeExpr = `COALESCE(release_type,'')`
 	}
+	ageRatingsExpr := `'[]'`
+	if hasAgeRatingsCol {
+		ageRatingsExpr = `COALESCE(age_ratings_json,'[]')`
+	}
 	gRows, err := srcDB.QueryContext(ctx, `
 		SELECT
 			id, system_slug, canonical_title, alt_titles_json, description,
 			COALESCE(release_date,''), COALESCE(developer,''), COALESCE(publisher,''),
 			genres_json, COALESCE(players,''), rating, COALESCE(region,''), `+releaseTypeExpr+`,
+			`+ageRatingsExpr+`,
 			screenscraper_id, launchbox_id, igdb_id, steamgriddb_id, source_priority,
 			COALESCE(field_sources_json,'{}'), COALESCE(provider_fetched_at,'{}'), updated_at
 		FROM games
@@ -319,16 +331,17 @@ func mergeSnapshotGames(
 			return nil, ctx.Err()
 		}
 		var (
-			oldID                           int64
-			altJSON, genresJSON, fsJSON, pf string
-			rating                          sql.NullFloat64
-			ssID, lbID, igdbID, sgdbID      sql.NullInt64
-			in                              storage.UpsertGameInput
+			oldID                                           int64
+			altJSON, genresJSON, ageRatingsJSON, fsJSON, pf string
+			rating                                          sql.NullFloat64
+			ssID, lbID, igdbID, sgdbID                      sql.NullInt64
+			in                                              storage.UpsertGameInput
 		)
 		if err := gRows.Scan(
 			&oldID, &in.SystemSlug, &in.CanonicalTitle, &altJSON, &in.Description,
 			&in.ReleaseDate, &in.Developer, &in.Publisher,
 			&genresJSON, &in.Players, &rating, &in.Region, &in.ReleaseType,
+			&ageRatingsJSON,
 			&ssID, &lbID, &igdbID, &sgdbID, &in.Source,
 			&fsJSON, &pf, &in.FetchedAt,
 		); err != nil {
@@ -339,6 +352,7 @@ func mergeSnapshotGames(
 		}
 		_ = json.Unmarshal([]byte(altJSON), &in.AltTitles)
 		_ = json.Unmarshal([]byte(genresJSON), &in.Genres)
+		_ = json.Unmarshal([]byte(ageRatingsJSON), &in.AgeRatings)
 		_ = json.Unmarshal([]byte(fsJSON), &in.FieldSources)
 		_ = json.Unmarshal([]byte(pf), &in.ProviderFetchedAt)
 		in.Rating = nullFloat64Ptr(rating)

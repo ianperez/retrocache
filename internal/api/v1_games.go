@@ -44,15 +44,16 @@ type batchLookupRequest struct {
 }
 
 type batchLookupItem struct {
-	System          string `json:"system"`
-	CRC32           string `json:"crc32"`
-	MD5             string `json:"md5"`
-	SHA1            string `json:"sha1"`
-	Filename        string `json:"filename"`
-	Size            int64  `json:"size"`
-	ScreenScraperID int64  `json:"screenscraper_id"`
-	IGDBID          int64  `json:"igdb_id"`
-	SteamGridDBID   int64  `json:"steamgriddb_id"`
+	System                string `json:"system"`
+	CRC32                 string `json:"crc32"`
+	MD5                   string `json:"md5"`
+	SHA1                  string `json:"sha1"`
+	Filename              string `json:"filename"`
+	Size                  int64  `json:"size"`
+	ScreenScraperID       int64  `json:"screenscraper_id"`
+	IGDBID                int64  `json:"igdb_id"`
+	SteamGridDBID         int64  `json:"steamgriddb_id"`
+	AllowFilenameFallback bool   `json:"allow_filename_fallback"`
 }
 
 type batchLookupResult struct {
@@ -161,15 +162,16 @@ func (s *Server) handleGameLookupBatch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		lq := storage.LookupQuery{
-			ScreenScraperID: item.ScreenScraperID,
-			IGDBID:          item.IGDBID,
-			SteamGridDBID:   item.SteamGridDBID,
-			SystemSlug:      slug,
-			CRC32:           strings.TrimSpace(item.CRC32),
-			MD5:             strings.TrimSpace(item.MD5),
-			SHA1:            strings.TrimSpace(item.SHA1),
-			RomSize:         item.Size,
-			RomFilename:     strings.TrimSpace(item.Filename),
+			ScreenScraperID:       item.ScreenScraperID,
+			IGDBID:                item.IGDBID,
+			SteamGridDBID:         item.SteamGridDBID,
+			SystemSlug:            slug,
+			CRC32:                 strings.TrimSpace(item.CRC32),
+			MD5:                   strings.TrimSpace(item.MD5),
+			SHA1:                  strings.TrimSpace(item.SHA1),
+			RomSize:               item.Size,
+			RomFilename:           strings.TrimSpace(item.Filename),
+			AllowFilenameFallback: item.AllowFilenameFallback,
 		}
 		queries[i] = lq
 		if lq.ScreenScraperID <= 0 && lq.IGDBID <= 0 && lq.SteamGridDBID <= 0 && lq.CRC32 == "" && lq.MD5 == "" && lq.SHA1 == "" && lq.RomFilename == "" {

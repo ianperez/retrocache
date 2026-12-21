@@ -3,8 +3,10 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -170,4 +172,143 @@ func (s *Store) PutRawResponse(ctx context.Context, r *RawResponse) error {
 		compressed, nullStr(r.ProviderGameID), r.GameID, nullStr(r.SystemID), r.FetchedAt, r.ExpiresAt, r.LastHitAt, r.HitCount,
 	)
 	return err
+}
+
+// ListRawResponsesBatch streams cached 200 provider_responses for a provider and endpoint in
+// deterministic cache_key order (decompressed) for offline backfill tasks.
+func (s *Store) ListRawResponsesBatch(ctx context.Context, provider, endpoint, afterCacheKey string, limit int) ([]RawResponse, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT
+			cache_key, provider, endpoint, output_format,
+			status_code, content_type, body_zstd,
+			COALESCE(provider_game_id, ''), game_id, COALESCE(system_id, ''),
+			fetched_at, expires_at, last_hit_at, hit_count
+		FROM provider_responses
+		WHERE provider = ? AND endpoint = ? AND status_code = 200 AND cache_key > ?
+		ORDER BY cache_key ASC
+		LIMIT ?
+	`, provider, endpoint, afterCacheKey, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	dec := getZstdDecoder()
+	out := make([]RawResponse, 0, min(limit, 128))
+	for rows.Next() {
+		var (
+			r         RawResponse
+			bodyZstd  []byte
+			gameID    sql.NullInt64
+			expiresAt sql.NullInt64
+		)
+		if err := rows.Scan(
+			&r.CacheKey, &r.Provider, &r.Endpoint, &r.OutputFormat,
+			&r.StatusCode, &r.ContentType, &bodyZstd,
+			&r.ProviderGameID, &gameID, &r.SystemID,
+			&r.FetchedAt, &expiresAt, &r.LastHitAt, &r.HitCount,
+		); err != nil {
+			return nil, err
+		}
+		if gameID.Valid {
+			v := gameID.Int64
+			r.GameID = &v
+		}
+		if expiresAt.Valid {
+			v := expiresAt.Int64
+			r.ExpiresAt = &v
+		}
+		decoded, err := dec.DecodeAll(bodyZstd, nil)
+		if err != nil {
+			// Skip corrupt compressed body rather than aborting the whole backfill; caller inspects len(Body).
+			r.Body = nil
+		} else {
+			r.Body = decoded
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// AgeRatingUpdate represents a provenance-checked offline backfill update for a canonical game.
+type AgeRatingUpdate struct {
+	GameID          int64
+	ScreenScraperID int64
+	IGDBID          int64
+	SystemSlug      string
+	Source          string
+	AgeRatings      []string
+}
+
+// ApplyAgeRatingBackfillBatch applies a batch of age_ratings updates in a single write transaction,
+// honoring provenance rank and preserving open-source attribution when ratings are identical.
+func (s *Store) ApplyAgeRatingBackfillBatch(ctx context.Context, updates []AgeRatingUpdate) (updated, skipped int, err error) {
+	if len(updates) == 0 {
+		return 0, 0, nil
+	}
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC().Unix()
+	for _, u := range updates {
+		if ctx.Err() != nil {
+			return updated, skipped, ctx.Err()
+		}
+		codes := NormalizeAgeRatings(u.AgeRatings)
+		if len(codes) == 0 {
+			skipped++
+			continue
+		}
+		var g *Game
+		switch {
+		case u.GameID > 0:
+			g, err = getGameWhereQ(ctx, tx, `WHERE id = ?`, u.GameID)
+		case u.ScreenScraperID > 0:
+			g, err = getGameWhereQ(ctx, tx, `WHERE screenscraper_id = ?`, u.ScreenScraperID)
+		case u.IGDBID > 0 && u.SystemSlug != "":
+			g, err = getGameWhereQ(ctx, tx, `WHERE system_slug = ? AND igdb_id = ?`, u.SystemSlug, u.IGDBID)
+		case u.IGDBID > 0:
+			g, err = getGameWhereQ(ctx, tx, `WHERE igdb_id = ? LIMIT 1`, u.IGDBID)
+		default:
+			skipped++
+			continue
+		}
+		if err != nil {
+			return updated, skipped, err
+		}
+		if g == nil {
+			skipped++
+			continue
+		}
+		if g.FieldSources == nil {
+			g.FieldSources = map[string]string{}
+		}
+		if len(g.AgeRatings) > 0 && SourceRank(u.Source) < SourceRank(g.FieldSources["age_ratings"]) {
+			skipped++
+			continue
+		}
+		if slices.Equal(g.AgeRatings, codes) {
+			skipped++
+			continue
+		}
+		g.FieldSources["age_ratings"] = u.Source
+		ratingsJSON, _ := json.Marshal(codes)
+		fsJSON, _ := json.Marshal(g.FieldSources)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE games SET age_ratings_json = ?, field_sources_json = ?, updated_at = ? WHERE id = ?
+		`, string(ratingsJSON), string(fsJSON), now, g.ID); err != nil {
+			return updated, skipped, err
+		}
+		updated++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return updated, skipped, nil
 }

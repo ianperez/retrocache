@@ -3,7 +3,7 @@ module github.com/ianperez/retrocache
 go 1.26.6
 
 require (
-	github.com/klauspost/compress v1.20.5
+	github.com/klauspost/compress v1.21.0
 	github.com/spf13/cobra v1.10.2
 	github.com/vmihailenco/msgpack/v5 v5.4.1
 	golang.org/x/sync v0.25.0

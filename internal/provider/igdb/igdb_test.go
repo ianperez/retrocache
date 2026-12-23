@@ -215,9 +215,14 @@ func TestIGDBTitleSearchRanking(t *testing.T) {
 					{"id": 393025, "name": "Final Fantasy VII", "version_parent": 427, "game_type": {"id": 0, "type": "Main Game"}, "platforms": [7], "cover": {"image_id": "co1"}, "total_rating_count": 2},
 					{"id": 427, "name": "Final Fantasy VII", "game_type": {"id": 0, "type": "Main Game"}, "platforms": [7], "cover": {"image_id": "co2"}, "screenshots": [{"image_id": "sc1"}], "total_rating_count": 2500, "rating_count": 1800, "total_rating": 91.2}
 				]`))
-			case "main_vs_remake":
+			case "ff7_expanded_vs_jp_main":
 				_, _ = w.Write([]byte(`[
-					{"id": 200, "name": "Resident Evil", "game_type": {"id": 8, "type": "Remake"}, "platforms": [7], "cover": {"image_id": "co1"}, "screenshots": [{"image_id": "sc1"}], "total_rating_count": 900},
+					{"id": 393025, "name": "Final Fantasy VII JP Test", "game_type": {"id": 0, "type": "Main Game"}, "platforms": [7], "cover": {"image_id": "cobny6"}, "total_rating_count": 11, "rating_count": 11, "total_rating": 89.69},
+					{"id": 427, "name": "Final Fantasy VII JP Test", "game_type": {"id": 10, "type": "Expanded Game"}, "platforms": [7], "cover": {"image_id": "co2"}, "screenshots": [{"image_id": "sc1"}], "total_rating_count": 1643, "rating_count": 1200, "total_rating": 90.1}
+				]`))
+			case "official_vs_mod":
+				_, _ = w.Write([]byte(`[
+					{"id": 200, "name": "Resident Evil", "game_type": {"id": 5, "type": "Mod"}, "platforms": [7], "cover": {"image_id": "co1"}, "screenshots": [{"image_id": "sc1"}], "total_rating_count": 900},
 					{"id": 100, "name": "Resident Evil", "game_type": {"id": 0, "type": "Main Game"}, "platforms": [7], "cover": {"image_id": "co2"}, "total_rating_count": 100}
 				]`))
 			case "name_vs_alt":
@@ -279,7 +284,8 @@ func TestIGDBTitleSearchRanking(t *testing.T) {
 		wantID int64
 	}{
 		{"variant_vs_main", "Final Fantasy VII.chd", 427},
-		{"main_vs_remake", "Resident Evil.chd", 100},
+		{"ff7_expanded_vs_jp_main", "Final Fantasy VII JP Test.chd", 427},
+		{"official_vs_mod", "Resident Evil.chd", 100},
 		{"name_vs_alt", "Xenogears.chd", 999},
 		{"tie_break_id", "Vagrant Story.chd", 300},
 	}

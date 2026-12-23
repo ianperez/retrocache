@@ -467,7 +467,7 @@ func clampRating(v float64) float64 {
 
 // selectBestSearchMatch collects all exact normalized Name matches (falling back to all exact
 // normalized AlternativeNames matches when none match Name) and picks the best candidate by:
-//  1. primary release tier (version_parent absent/0 with Main Game > unspecified > other > Mod > variant),
+//  1. primary release tier (standalone official release > standalone mod/add-on > version_parent variant),
 //  2. media presence (cover + screenshots > either > none),
 //  3. higher total_rating_count,
 //  4. higher rating_count,
@@ -537,12 +537,10 @@ func searchPrimaryTier(r *GameRecord) int {
 		return 0
 	}
 	if r.GameType == nil || strings.TrimSpace(r.GameType.Type) == "" {
-		return 3
+		return 2
 	}
 	switch strings.ToLower(strings.TrimSpace(r.GameType.Type)) {
-	case "main game":
-		return 4
-	case "mod":
+	case "mod", "dlc / add-on", "expansion", "episode", "season", "update":
 		return 1
 	default:
 		return 2

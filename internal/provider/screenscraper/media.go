@@ -137,6 +137,8 @@ func (s *Service) handleMediaEndpoint(w http.ResponseWriter, r *http.Request, en
 
 // FetchGameMedia downloads a media asset from ScreenScraper into MediaCAS without writing to an
 // http.ResponseWriter, allowing multi-provider fallback in provider.Aggregator.
+// It resolves an ordered candidate region list (honoring cached jeuInfos when present) and skips
+// negative-cached or 404 regions so available regions (e.g. "wor" or regionless "") are used.
 func (s *Service) FetchGameMedia(
 	ctx context.Context,
 	game *storage.Game,
@@ -149,20 +151,140 @@ func (s *Service) FetchGameMedia(
 		return nil, nil
 	}
 
-	req := s.buildGameMediaRequest(game, rawMediaType, regionParam)
-	if !forceBypass {
-		if asset, hit := provutil.LookupCachedMedia(ctx, s.cas, req.CacheKey, s.nowFunc()); hit {
+	ssMediaType := config.ResolveMediaType(rawMediaType)
+	endpointName := "mediaJeu"
+	if strings.HasPrefix(strings.ToLower(ssMediaType), "video") {
+		endpointName = "mediaVideoJeu"
+	}
+	cat := storage.ClassifyMediaCategory(endpointName, ssMediaType, "", "image")
+	if !s.cfg.MediaPolicy(cat).Enabled {
+		return nil, nil
+	}
+
+	candidates, knownMissing := s.resolveMediaRegionCandidates(ctx, game, ssMediaType, regionParam, forceBypass)
+	if knownMissing || len(candidates) == 0 {
+		return nil, nil
+	}
+
+	now := s.nowFunc()
+	for _, reg := range candidates {
+		req := s.buildGameMediaRequestForRegion(game, ssMediaType, reg)
+		if !forceBypass {
+			if asset, hit := provutil.LookupCachedMedia(ctx, s.cas, req.CacheKey, now); hit {
+				if asset != nil && asset.Blob != nil {
+					return asset, nil
+				}
+				// Negative-cached 404 for this region: continue trying remaining candidates.
+				continue
+			}
+		}
+		asset, err := s.fetchMediaAsset(ctx, req, prio, false)
+		if err != nil {
+			// Quota circuit open, cancellation, or upstream 5xx: stop fallback immediately.
+			return nil, err
+		}
+		if asset != nil && asset.Blob != nil {
 			return asset, nil
 		}
 	}
-	if !s.cfg.MediaPolicy(req.Category).Enabled {
-		return nil, nil
-	}
-	return s.fetchMediaAsset(ctx, req, prio, false)
+	return nil, nil
 }
 
-func (s *Service) buildGameMediaRequest(game *storage.Game, rawMediaType, regionParam string) mediaFetchRequest {
-	ssMediaType := config.ResolveMediaType(rawMediaType)
+func (s *Service) cachedJeuInfosMediaRegions(ctx context.Context, ssGameID int64, ssMediaType string) (hasJeuInfos bool, regions []string) {
+	raw, err := s.store.FindRawByGameIDAnyFormat(ctx, "screenscraper", "jeuInfos", strconv.FormatInt(ssGameID, 10))
+	if err != nil || raw == nil || len(raw.Body) == 0 {
+		return false, nil
+	}
+	env, err := ParseEnvelope(raw.Body, raw.OutputFormat)
+	if err != nil || env == nil || env.Response.Jeu == nil || len(env.Response.Jeu.Medias) == 0 {
+		return false, nil
+	}
+	seen := make(map[string]struct{})
+	for _, m := range env.Response.Jeu.Medias {
+		if !strings.EqualFold(strings.TrimSpace(string(m.Type)), ssMediaType) {
+			continue
+		}
+		reg := strings.ToLower(strings.TrimSpace(string(m.Region)))
+		if reg == "" && strings.TrimSpace(string(m.URL)) != "" {
+			if u, perr := url.Parse(strings.TrimSpace(string(m.URL))); perr == nil {
+				_, reg = ParseMediaParam(u.Query().Get("media"))
+			}
+		}
+		if _, dup := seen[reg]; dup {
+			continue
+		}
+		seen[reg] = struct{}{}
+		regions = append(regions, reg)
+	}
+	return true, regions
+}
+
+func (s *Service) resolveMediaRegionCandidates(ctx context.Context, game *storage.Game, ssMediaType, regionParam string, forceBypass bool) (candidates []string, knownMissing bool) {
+	if strings.Contains(ssMediaType, "(") {
+		return []string{""}, false
+	}
+
+	var prefOrder []string
+	seenPref := make(map[string]struct{})
+	addPref := func(r string) {
+		norm := strings.ToLower(strings.TrimSpace(r))
+		if norm == "" {
+			return
+		}
+		if _, dup := seenPref[norm]; dup {
+			return
+		}
+		seenPref[norm] = struct{}{}
+		prefOrder = append(prefOrder, norm)
+	}
+	addPref(regionParam)
+	for _, r := range s.cfg.ScreenScraper.PreferredRegions {
+		addPref(r)
+	}
+	if len(prefOrder) == 0 {
+		prefOrder = []string{""}
+	}
+
+	hasJeu, advertised := s.cachedJeuInfosMediaRegions(ctx, *game.ScreenScraperID, ssMediaType)
+	if !hasJeu {
+		return prefOrder, false
+	}
+	if len(advertised) == 0 {
+		if forceBypass {
+			return prefOrder, false
+		}
+		return nil, true
+	}
+
+	advSet := make(map[string]struct{}, len(advertised))
+	for _, r := range advertised {
+		advSet[r] = struct{}{}
+	}
+
+	ordered := make([]string, 0, len(advertised))
+	added := make(map[string]struct{}, len(advertised))
+	addOrdered := func(r string) {
+		if _, dup := added[r]; dup {
+			return
+		}
+		added[r] = struct{}{}
+		ordered = append(ordered, r)
+	}
+	for _, r := range prefOrder {
+		if _, ok := advSet[r]; ok {
+			addOrdered(r)
+		}
+	}
+	if _, ok := advSet[""]; ok {
+		addOrdered("")
+	}
+	for _, r := range advertised {
+		addOrdered(r)
+	}
+	return ordered, false
+}
+
+func (s *Service) buildGameMediaRequestForRegion(game *storage.Game, ssMediaType, chosenRegion string) mediaFetchRequest {
 	ssSysID := s.resolveSSSystemID(game.SystemSlug)
 	endpointFile := "mediaJeu.php"
 	endpointName := "mediaJeu"
@@ -171,10 +293,7 @@ func (s *Service) buildGameMediaRequest(game *storage.Game, rawMediaType, region
 		endpointName = "mediaVideoJeu"
 	}
 
-	chosenRegion := strings.ToLower(strings.TrimSpace(regionParam))
-	if chosenRegion == "" && len(s.cfg.ScreenScraper.PreferredRegions) > 0 {
-		chosenRegion = s.cfg.ScreenScraper.PreferredRegions[0]
-	}
+	chosenRegion = strings.ToLower(strings.TrimSpace(chosenRegion))
 	mediaParam := ssMediaType
 	if chosenRegion != "" && !strings.Contains(ssMediaType, "(") {
 		mediaParam = fmt.Sprintf("%s(%s)", ssMediaType, chosenRegion)
@@ -192,7 +311,7 @@ func (s *Service) buildGameMediaRequest(game *storage.Game, rawMediaType, region
 	targetURL := fmt.Sprintf("%s/%s?%s", strings.TrimRight(s.cfg.ScreenScraper.BaseURL, "/"), endpointFile, outParams.Encode())
 	cacheKey := provutil.SHA256Hex(strings.Join([]string{
 		"screenscraper", endpointName, inQ.Get("systemeid"), jeuidStr,
-		strings.ToLower(ssMediaType), strings.ToLower(chosenRegion), "", "", "",
+		strings.ToLower(ssMediaType), chosenRegion, "", "", "",
 	}, "|"))
 	gid := game.ID
 

@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/ianperez/retrocache/internal/config"
-	"github.com/ianperez/retrocache/internal/provider/internal/provutil"
 	"github.com/ianperez/retrocache/internal/storage"
 	"github.com/ianperez/retrocache/internal/upstream"
 )
@@ -166,7 +165,6 @@ func (s *Service) PrewarmGameLowPriority(
 		return res, nil
 	}
 
-	now := s.nowFunc()
 	for _, rawMT := range mediaTypes {
 		if ctx.Err() != nil {
 			return res, ctx.Err()
@@ -179,15 +177,7 @@ func (s *Service) PrewarmGameLowPriority(
 			continue
 		}
 
-		req := s.buildGameMediaRequest(game, ssMT, "")
-		if _, hit := provutil.LookupCachedMedia(ctx, s.cas, req.CacheKey, now); hit {
-			continue
-		}
-		if !s.cfg.MediaPolicy(req.Category).Enabled {
-			continue
-		}
-
-		asset, ferr := s.fetchMediaAsset(ctx, req, upstream.PriorityLow, false)
+		asset, ferr := s.FetchGameMedia(ctx, game, ssMT, "", false, upstream.PriorityLow)
 		if ferr != nil {
 			if _, isQuota := upstream.IsQuotaCircuitOpen(ferr); isQuota {
 				return res, ferr

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -247,6 +248,29 @@ func upsertGameTx(
 			if err := mergeAndUpdateGameTx(ctx, tx, existing, in, now); err != nil {
 				return 0, false, 0, err
 			}
+			if existing.NormalizedTitle != "" {
+				siblings, err := listGamesWhereTx(ctx, tx, `SELECT`+gameSelectColumns+` FROM games WHERE system_slug = ? AND normalized_title = ? AND id != ? ORDER BY id ASC`, existing.SystemSlug, existing.NormalizedTitle, existing.ID)
+				if err != nil {
+					return 0, false, 0, err
+				}
+				var compat []*Game
+				for _, sib := range siblings {
+					if canMergeCanonicalGames(existing, sib) {
+						compat = append(compat, sib)
+					}
+				}
+				if len(compat) == 1 {
+					survivor, loser := existing, compat[0]
+					if loser.ID < survivor.ID {
+						survivor, loser = loser, survivor
+					}
+					if err := mergeDuplicateGameTx(ctx, tx, survivor, loser, now); err != nil {
+						return 0, false, 0, err
+					}
+					gameID = survivor.ID
+					targetSlug = survivor.SystemSlug
+				}
+			}
 		}
 	}
 
@@ -255,6 +279,121 @@ func upsertGameTx(
 		return 0, false, 0, err
 	}
 	return gameID, created, added, nil
+}
+
+func areReleaseTypesCompatibleForCollisionMerge(a, b *Game) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	rtA := strings.ToLower(strings.TrimSpace(a.ReleaseType))
+	rtB := strings.ToLower(strings.TrimSpace(b.ReleaseType))
+	if rtA == rtB {
+		return true
+	}
+	srcA := strings.ToLower(strings.TrimSpace(a.FieldSources["release_type"]))
+	srcB := strings.ToLower(strings.TrimSpace(b.FieldSources["release_type"]))
+	if isDistinctUnofficialType(rtA) || isDistinctUnofficialType(rtB) {
+		return isHomebrewOrUnlicensed(rtA) && isHomebrewOrUnlicensed(rtB) && (srcA == "libretro") != (srcB == "libretro")
+	}
+	if (isPreReleaseType(rtA) && srcA != "libretro") || (isPreReleaseType(rtB) && srcB != "libretro") {
+		return false
+	}
+	return true
+}
+
+func canMergeCanonicalGames(a, b *Game) bool {
+	if a == nil || b == nil || a.ID == b.ID {
+		return false
+	}
+	if a.SystemSlug != b.SystemSlug || a.NormalizedTitle == "" || a.NormalizedTitle != b.NormalizedTitle {
+		return false
+	}
+	conflicts := func(x, y *int64) bool {
+		return x != nil && *x > 0 && y != nil && *y > 0 && *x != *y
+	}
+	if conflicts(a.ScreenScraperID, b.ScreenScraperID) ||
+		conflicts(a.LaunchBoxID, b.LaunchBoxID) ||
+		conflicts(a.IGDBID, b.IGDBID) ||
+		conflicts(a.SteamGridDBID, b.SteamGridDBID) {
+		return false
+	}
+	return areReleaseTypesCompatibleForCollisionMerge(a, b)
+}
+
+func cloneInt64Ptr(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneFloat64Ptr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func gameToUpsertInput(g *Game) UpsertGameInput {
+	return UpsertGameInput{
+		SystemSlug:        g.SystemSlug,
+		CanonicalTitle:    g.CanonicalTitle,
+		AltTitles:         slices.Clone(g.AltTitles),
+		Description:       g.Description,
+		ReleaseDate:       g.ReleaseDate,
+		Developer:         g.Developer,
+		Publisher:         g.Publisher,
+		Genres:            slices.Clone(g.Genres),
+		Players:           g.Players,
+		Rating:            cloneFloat64Ptr(g.Rating),
+		Region:            g.Region,
+		ReleaseType:       g.ReleaseType,
+		AgeRatings:        slices.Clone(g.AgeRatings),
+		ScreenScraperID:   cloneInt64Ptr(g.ScreenScraperID),
+		LaunchBoxID:       cloneInt64Ptr(g.LaunchBoxID),
+		IGDBID:            cloneInt64Ptr(g.IGDBID),
+		SteamGridDBID:     cloneInt64Ptr(g.SteamGridDBID),
+		Source:            g.SourcePriority,
+		FetchedAt:         g.UpdatedAt,
+		FieldSources:      maps.Clone(g.FieldSources),
+		ProviderFetchedAt: maps.Clone(g.ProviderFetchedAt),
+	}
+}
+
+// mergeDuplicateGameTx consolidates loser into survivor atomically, re-homing all child rows,
+// deleting loser BEFORE updating survivor (to satisfy SQLite UNIQUE constraints on external IDs),
+// and running a full provenance-aware field merge.
+func mergeDuplicateGameTx(ctx context.Context, tx *sql.Tx, survivor, loser *Game, now int64) error {
+	loserIn := gameToUpsertInput(loser)
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO rom_hashes (game_id, system_slug, crc32, md5, sha1, rom_size, rom_filename, source)
+		SELECT ?, system_slug, crc32, md5, sha1, rom_size, rom_filename, source
+		FROM rom_hashes WHERE game_id = ?
+	`, survivor.ID, loser.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM rom_hashes WHERE game_id = ?`, loser.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE media_assets SET game_id = ? WHERE game_id = ?`, survivor.ID, loser.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE provider_responses SET game_id = ? WHERE game_id = ?`, survivor.ID, loser.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO game_alt_titles (game_id, system_slug, normalized_title)
+		SELECT ?, system_slug, normalized_title FROM game_alt_titles WHERE game_id = ?
+	`, survivor.ID, loser.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM games WHERE id = ?`, loser.ID); err != nil {
+		return err
+	}
+	return mergeAndUpdateGameTx(ctx, tx, survivor, loserIn, now)
 }
 
 // AppendAltTitlesByLaunchBoxID attaches LaunchBox <GameAlternateName> entries to matching

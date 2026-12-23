@@ -90,7 +90,8 @@ func newMockScreenScraper(t *testing.T) *mockScreenScraper {
 					"note":{"text":"19"},
 					"medias":[
 						{"type":"box-2D","region":"us","url":"https:\/\/neoclone.screenscraper.fr\/api2\/mediaJeu.php?devid=dev1&devpassword=TopSecretDevPass&ssid=user1&sspassword=TopSecretUserPass&systemeid=4&jeuid=777&media=box-2D(us)"},
-						{"type":"video","region":"wor","url":"https:\/\/neoclone.screenscraper.fr\/api2\/mediaVideoJeu.php?devid=dev1&devpassword=TopSecretDevPass&systemeid=4&jeuid=777&media=video"}
+						{"type":"video","region":"wor","url":"https:\/\/neoclone.screenscraper.fr\/api2\/mediaVideoJeu.php?devid=dev1&devpassword=TopSecretDevPass&systemeid=4&jeuid=777&media=video"},
+						{"type":"manuel","region":"us","url":"https:\/\/neoclone.screenscraper.fr\/api2\/mediaJeu.php?devid=dev1&devpassword=TopSecretDevPass&systemeid=4&jeuid=777&media=manuel(us)"}
 					],
 					"roms":[
 						{"id":"1","romfilename":"Super Metroid (USA).sfc","romsize":"3145728","crc":"D63ED5F8","md5":"21f3e98df4780ee1c667b84e57d88675","sha1":"da957f0d63d14cb441d215462904c4fa8519c613"}

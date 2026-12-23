@@ -195,3 +195,112 @@ func TestIGDBAuthRetryLookupAndColdMediaFetch(t *testing.T) {
 		t.Fatalf("expected pico8 (igdb_platform_id=0) title fallback to skip upstream, got g=%v err=%v calls=%d->%d", gSkip, err, beforeGames, gameCalls.Load())
 	}
 }
+
+func TestIGDBTitleSearchRanking(t *testing.T) {
+	var seenQueries []string
+	var mode string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"tok_rank","expires_in":3600,"token_type":"bearer"}`))
+		case "/v4/games":
+			b, _ := io.ReadAll(r.Body)
+			seenQueries = append(seenQueries, string(b))
+			w.Header().Set("Content-Type", "application/json")
+			switch mode {
+			case "variant_vs_main":
+				_, _ = w.Write([]byte(`[
+					{"id": 393025, "name": "Final Fantasy VII", "version_parent": 427, "game_type": {"id": 0, "type": "Main Game"}, "platforms": [7], "cover": {"image_id": "co1"}, "total_rating_count": 2},
+					{"id": 427, "name": "Final Fantasy VII", "game_type": {"id": 0, "type": "Main Game"}, "platforms": [7], "cover": {"image_id": "co2"}, "screenshots": [{"image_id": "sc1"}], "total_rating_count": 2500, "rating_count": 1800, "total_rating": 91.2}
+				]`))
+			case "main_vs_remake":
+				_, _ = w.Write([]byte(`[
+					{"id": 200, "name": "Resident Evil", "game_type": {"id": 8, "type": "Remake"}, "platforms": [7], "cover": {"image_id": "co1"}, "screenshots": [{"image_id": "sc1"}], "total_rating_count": 900},
+					{"id": 100, "name": "Resident Evil", "game_type": {"id": 0, "type": "Main Game"}, "platforms": [7], "cover": {"image_id": "co2"}, "total_rating_count": 100}
+				]`))
+			case "name_vs_alt":
+				_, _ = w.Write([]byte(`[
+					{"id": 10, "name": "Other Title", "alternative_names": [{"name": "Xenogears"}], "game_type": {"id": 0, "type": "Main Game"}, "platforms": [7], "cover": {"image_id": "co1"}, "screenshots": [{"image_id": "sc1"}], "total_rating_count": 9999},
+					{"id": 999, "name": "Xenogears", "game_type": {"id": 0, "type": "Main Game"}, "platforms": [7], "total_rating_count": 5}
+				]`))
+			case "tie_break_id":
+				_, _ = w.Write([]byte(`[
+					{"id": 500, "name": "Vagrant Story", "game_type": {"id": 0, "type": "Main Game"}, "platforms": [7], "cover": {"image_id": "co1"}, "total_rating_count": 50, "rating_count": 50, "total_rating": 88.0},
+					{"id": 300, "name": "Vagrant Story", "game_type": {"id": 0, "type": "Main Game"}, "platforms": [7], "cover": {"image_id": "co2"}, "total_rating_count": 50, "rating_count": 50, "total_rating": 88.0}
+				]`))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	systems, err := config.LoadEmbeddedSystems()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	store, err := storage.Open(context.Background(), filepath.Join(dir, "test.db"), systems)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cas, err := storage.NewMediaCAS(store, filepath.Join(dir, "media"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.IGDB.BaseURL = srv.URL + "/v4"
+	cfg.IGDB.AuthURL = srv.URL + "/oauth2/token"
+	cfg.IGDB.ImageBaseURL = srv.URL + "/images"
+	cfg.IGDB.ClientID = "cid"
+	cfg.IGDB.ClientSecret = "csec"
+
+	rootCtx, cancel := context.WithCancel(context.Background())
+	sched := upstream.NewScheduler(rootCtx, 2, 600, nil, nil)
+	defer func() {
+		cancel()
+		sched.Wait()
+	}()
+
+	allowed := upstream.AppendURLHost([]string{"igdb.com", "twitch.tv"}, srv.URL)
+	authClient := upstream.NewHTTPClient(upstream.TransportOptions{AllowedDomains: allowed, AllowLoopback: true, DisableRedirects: true})
+	apiClient := upstream.NewHTTPClient(upstream.TransportOptions{AllowedDomains: allowed, AllowLoopback: true})
+	tm := igdb.NewTokenManager(cfg.IGDB.AuthURL, cfg.IGDB.ClientID, cfg.IGDB.ClientSecret, authClient)
+	svc := igdb.NewService(cfg, store, cas, systems, tm, apiClient, apiClient, allowed, true, sched, nil)
+
+	cases := []struct {
+		mode   string
+		title  string
+		wantID int64
+	}{
+		{"variant_vs_main", "Final Fantasy VII.chd", 427},
+		{"main_vs_remake", "Resident Evil.chd", 100},
+		{"name_vs_alt", "Xenogears.chd", 999},
+		{"tie_break_id", "Vagrant Story.chd", 300},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			mode = tc.mode
+			g, _, err := svc.LookupGame(context.Background(), storage.LookupQuery{
+				SystemSlug:  "psx",
+				RomFilename: tc.title,
+			}, nil, upstream.PriorityHigh)
+			if err != nil {
+				t.Fatalf("LookupGame(%s) failed: %v", tc.mode, err)
+			}
+			if g == nil || g.IGDBID == nil || *g.IGDBID != tc.wantID {
+				t.Fatalf("LookupGame(%s) picked %+v, want igdb_id=%d", tc.mode, g, tc.wantID)
+			}
+		})
+	}
+
+	if len(seenQueries) == 0 || !strings.Contains(seenQueries[0], "version_parent") || !strings.Contains(seenQueries[0], "limit 10;") {
+		t.Fatalf("expected updated Apicalypse fields and limit 10, got %v", seenQueries)
+	}
+}

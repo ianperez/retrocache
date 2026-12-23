@@ -148,7 +148,7 @@ func (s *Service) LookupGame(
 			return nil, false, nil
 		}
 		exactTitle = storage.NormalizeTitle(cleaned)
-		apicalypse = fmt.Sprintf(`search "%s"; fields %s; where platforms = (%d); limit 5;`, escaped, gameFields, platID)
+		apicalypse = fmt.Sprintf(`search "%s"; fields %s; where platforms = (%d); limit 10;`, escaped, gameFields, platID)
 		cacheKey = provutil.SHA256Hex(fmt.Sprintf("igdb|games|search|%d|%s", platID, exactTitle))
 	}
 
@@ -206,26 +206,7 @@ func (s *Service) LookupGame(
 		if igdbID > 0 {
 			chosen = &records[0]
 		} else {
-			// Accept exact normalized title match only to prevent remake/sequel false positives.
-			for i := range records {
-				if storage.NormalizeTitle(records[i].Name) == exactTitle {
-					chosen = &records[i]
-					break
-				}
-			}
-			if chosen == nil {
-				for i := range records {
-					for _, alt := range records[i].AlternativeNames {
-						if storage.NormalizeTitle(alt.Name) == exactTitle {
-							chosen = &records[i]
-							break
-						}
-					}
-					if chosen != nil {
-						break
-					}
-				}
-			}
+			chosen = selectBestSearchMatch(records, exactTitle)
 		}
 
 		if chosen == nil || chosen.ID <= 0 {

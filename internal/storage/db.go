@@ -97,6 +97,10 @@ func Open(ctx context.Context, dbPath string, systems *config.SystemRegistry) (*
 		_ = writeDB.Close()
 		return nil, fmt.Errorf("backfill alt titles and dedup: %w", err)
 	}
+	if err := deduplicateCanonicalNormalizedTitles(ctx, writeDB); err != nil {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("deduplicate canonical normalized titles: %w", err)
+	}
 	if systems != nil {
 		if err := seedSystems(ctx, writeDB, systems); err != nil {
 			_ = writeDB.Close()

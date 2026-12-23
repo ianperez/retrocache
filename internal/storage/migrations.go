@@ -521,6 +521,170 @@ func deduplicateLibretroOrphansByAltTitles(ctx context.Context, db *sql.DB, targ
 	return mergedCount, nil
 }
 
+// deduplicateCanonicalNormalizedTitles runs a tracked one-time Go migration consolidating
+// unambiguous duplicate (system_slug, normalized_title) rows using full provenance-aware merging.
+// A duplicate subset is only merged when every row in its connected compatibility component is
+// pairwise compatible (clique check), preventing ambiguous bridging merges.
+func deduplicateCanonicalNormalizedTitles(ctx context.Context, db *sql.DB) error {
+	return runGoMigration(ctx, db, "go_010_dedup_normalized_titles", func(ctx context.Context, db *sql.DB) (func(*sql.Tx) error, error) {
+		type dupKey struct {
+			sys  string
+			norm string
+		}
+		gRows, err := db.QueryContext(ctx, `
+			SELECT system_slug, normalized_title
+			FROM games
+			WHERE normalized_title != ''
+			GROUP BY system_slug, normalized_title
+			HAVING COUNT(1) > 1
+		`)
+		if err != nil {
+			return nil, err
+		}
+		var keys []dupKey
+		for gRows.Next() {
+			var k dupKey
+			if err := gRows.Scan(&k.sys, &k.norm); err != nil {
+				_ = gRows.Close()
+				return nil, err
+			}
+			keys = append(keys, k)
+		}
+		gRowsErr := gRows.Err()
+		if err := gRows.Close(); err != nil {
+			return nil, err
+		}
+		if gRowsErr != nil {
+			return nil, gRowsErr
+		}
+		if len(keys) == 0 {
+			return nil, nil
+		}
+
+		type mergePair struct {
+			survivorID int64
+			loserID    int64
+		}
+		var plans []mergePair
+
+		for _, k := range keys {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			rRows, err := db.QueryContext(ctx, `
+				SELECT`+gameSelectColumns+`
+				FROM games
+				WHERE system_slug = ? AND normalized_title = ?
+				ORDER BY id ASC
+			`, k.sys, k.norm)
+			if err != nil {
+				return nil, err
+			}
+			var group []*Game
+			for rRows.Next() {
+				g, scanErr := scanGameRows(rRows)
+				if scanErr != nil {
+					_ = rRows.Close()
+					return nil, scanErr
+				}
+				group = append(group, g)
+			}
+			rRowsErr := rRows.Err()
+			if err := rRows.Close(); err != nil {
+				return nil, err
+			}
+			if rRowsErr != nil {
+				return nil, rRowsErr
+			}
+			if len(group) < 2 {
+				continue
+			}
+
+			// Partition into connected components under canMergeCanonicalGames.
+			visited := make([]bool, len(group))
+			for i := range group {
+				if visited[i] {
+					continue
+				}
+				var comp []int
+				queue := []int{i}
+				visited[i] = true
+				for len(queue) > 0 {
+					cur := queue[0]
+					queue = queue[1:]
+					comp = append(comp, cur)
+					for j := range group {
+						if !visited[j] && canMergeCanonicalGames(group[cur], group[j]) {
+							visited[j] = true
+							queue = append(queue, j)
+						}
+					}
+				}
+				if len(comp) < 2 {
+					continue
+				}
+				// Require every pair in the component to be mutually compatible (clique check)
+				// so an unattributed bridging row never forces an ambiguous merge.
+				isClique := true
+				for a := 0; a < len(comp) && isClique; a++ {
+					for b := a + 1; b < len(comp); b++ {
+						if !canMergeCanonicalGames(group[comp[a]], group[comp[b]]) {
+							isClique = false
+							break
+						}
+					}
+				}
+				if !isClique {
+					continue
+				}
+				survivorIdx := comp[0]
+				for _, idx := range comp[1:] {
+					if idx < survivorIdx {
+						survivorIdx = idx
+					}
+				}
+				for _, idx := range comp {
+					if idx == survivorIdx {
+						continue
+					}
+					plans = append(plans, mergePair{
+						survivorID: group[survivorIdx].ID,
+						loserID:    group[idx].ID,
+					})
+				}
+			}
+		}
+
+		if len(plans) == 0 {
+			return nil, nil
+		}
+
+		return func(tx *sql.Tx) error {
+			now := time.Now().UTC().Unix()
+			for _, p := range plans {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				survivor, err := getGameWhereQ(ctx, tx, `WHERE id = ?`, p.survivorID)
+				if err != nil {
+					return err
+				}
+				loser, err := getGameWhereQ(ctx, tx, `WHERE id = ?`, p.loserID)
+				if err != nil {
+					return err
+				}
+				if survivor == nil || loser == nil || !canMergeCanonicalGames(survivor, loser) {
+					continue
+				}
+				if err := mergeDuplicateGameTx(ctx, tx, survivor, loser, now); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, nil
+	})
+}
+
 func seedSystems(ctx context.Context, db *sql.DB, reg *config.SystemRegistry) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {

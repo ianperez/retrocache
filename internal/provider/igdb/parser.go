@@ -13,7 +13,7 @@ import (
 	"github.com/ianperez/retrocache/internal/storage"
 )
 
-const gameFields = "id,name,alternative_names.name,summary,first_release_date,genres.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,total_rating,rating,platforms,cover.image_id,screenshots.image_id,artworks.image_id,game_modes.name,multiplayer_modes.offlinemax,multiplayer_modes.onlinemax,game_type.type,age_ratings.organization.name,age_ratings.rating_category.rating"
+const gameFields = "id,name,alternative_names.name,summary,first_release_date,genres.name,involved_companies.developer,involved_companies.publisher,involved_companies.company.name,total_rating,rating,rating_count,total_rating_count,version_parent,platforms,cover.image_id,screenshots.image_id,artworks.image_id,game_modes.name,multiplayer_modes.offlinemax,multiplayer_modes.onlinemax,game_type.type,age_ratings.organization.name,age_ratings.rating_category.rating"
 
 var validImageIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
@@ -28,6 +28,9 @@ type GameRecord struct {
 	Involved         []InvolvedCompany `json:"involved_companies"`
 	TotalRating      *float64          `json:"total_rating"`
 	Rating           *float64          `json:"rating"`
+	RatingCount      int               `json:"rating_count,omitempty"`
+	TotalRatingCount int               `json:"total_rating_count,omitempty"`
+	VersionParent    *int64            `json:"version_parent,omitempty"`
 	Platforms        []int             `json:"platforms"`
 	Cover            *ImageRef         `json:"cover"`
 	Screenshots      []ImageRef        `json:"screenshots"`
@@ -460,6 +463,109 @@ func igdbRatingIDToCanonical(boardHint string, id int) (string, bool) {
 
 func clampRating(v float64) float64 {
 	return math.Round(max(0.0, min(1.0, v))*10000) / 10000
+}
+
+// selectBestSearchMatch collects all exact normalized Name matches (falling back to all exact
+// normalized AlternativeNames matches when none match Name) and picks the best candidate by:
+//  1. primary release tier (version_parent absent/0 with Main Game > unspecified > other > Mod > variant),
+//  2. media presence (cover + screenshots > either > none),
+//  3. higher total_rating_count,
+//  4. higher rating_count,
+//  5. higher total_rating,
+//  6. deterministic tie-break by lower id.
+func selectBestSearchMatch(records []GameRecord, exactTitle string) *GameRecord {
+	if len(records) == 0 || exactTitle == "" {
+		return nil
+	}
+	var matches []*GameRecord
+	for i := range records {
+		if storage.NormalizeTitle(records[i].Name) == exactTitle {
+			matches = append(matches, &records[i])
+		}
+	}
+	if len(matches) == 0 {
+		for i := range records {
+			for _, alt := range records[i].AlternativeNames {
+				if storage.NormalizeTitle(alt.Name) == exactTitle {
+					matches = append(matches, &records[i])
+					break
+				}
+			}
+		}
+	}
+	if len(matches) == 0 {
+		return nil
+	}
+
+	best := matches[0]
+	for _, cand := range matches[1:] {
+		if isBetterSearchCandidate(cand, best) {
+			best = cand
+		}
+	}
+	return best
+}
+
+func isBetterSearchCandidate(a, b *GameRecord) bool {
+	if ta, tb := searchPrimaryTier(a), searchPrimaryTier(b); ta != tb {
+		return ta > tb
+	}
+	if ma, mb := searchMediaScore(a), searchMediaScore(b); ma != mb {
+		return ma > mb
+	}
+	if a.TotalRatingCount != b.TotalRatingCount {
+		return a.TotalRatingCount > b.TotalRatingCount
+	}
+	if a.RatingCount != b.RatingCount {
+		return a.RatingCount > b.RatingCount
+	}
+	ra, rb := 0.0, 0.0
+	if a.TotalRating != nil {
+		ra = *a.TotalRating
+	}
+	if b.TotalRating != nil {
+		rb = *b.TotalRating
+	}
+	if ra != rb {
+		return ra > rb
+	}
+	return a.ID < b.ID
+}
+
+func searchPrimaryTier(r *GameRecord) int {
+	if r.VersionParent != nil && *r.VersionParent != 0 {
+		return 0
+	}
+	if r.GameType == nil || strings.TrimSpace(r.GameType.Type) == "" {
+		return 3
+	}
+	switch strings.ToLower(strings.TrimSpace(r.GameType.Type)) {
+	case "main game":
+		return 4
+	case "mod":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func searchMediaScore(r *GameRecord) int {
+	hasCover := r.Cover != nil && strings.TrimSpace(r.Cover.ImageID) != ""
+	hasSS := false
+	for _, s := range r.Screenshots {
+		if strings.TrimSpace(s.ImageID) != "" {
+			hasSS = true
+			break
+		}
+	}
+	switch {
+	case hasCover && hasSS:
+		return 2
+	case hasCover || hasSS:
+		return 1
+	default:
+		return 0
+	}
 }
 
 // SelectMediaImage picks the validated IGDB image_id and size preset for a normalized media type.
